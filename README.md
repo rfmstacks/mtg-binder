@@ -13,6 +13,17 @@ Works on phones and computers. Everything is saved in this browser (IndexedDB). 
 5. Check each card the app found. Confirm it, pick a different printing, type a correction, or mark the pocket empty. Save when you are happy.
 6. Browse binders and pages, or use Search to ask “where is my Sol Ring?”
 
+## Taking photos
+
+The reader works best when it can see each card’s name bar and the type line just under the art.
+
+- Hold the phone straight over the page, not from a sharp angle.
+- Fill the frame with the binder page, leaving only a little background.
+- Make sure the whole page is in focus and reasonably bright.
+- Tilt slightly if rainbow foil glare washes out a name.
+- Sleeves are fine. If a name is still cut off after Auto-align, drag the gold corners so every title sits inside its cell.
+- Always check the review screen. The app may name the card correctly but pick a different printing (set) than the one in the binder.
+
 ## Publishing on GitHub Pages
 
 This is a static site: no build step. Push the files in this folder to a GitHub repository, then in the repo’s Settings → Pages, set the source to the branch that holds these files (usually `main`, folder `/`). The site will be at `https://YOUR_USER.github.io/REPO_NAME/`.

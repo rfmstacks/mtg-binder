@@ -8,7 +8,7 @@
 "use strict";
 
 const DB_NAME = "mtg-binder-catalog";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const SCRYFALL = "https://api.scryfall.com";
 const SCRYFALL_GAP_MS = 120; // stay comfortably under 10 requests/second
 const MAX_IMAGE_EDGE = 2400;
@@ -90,6 +90,9 @@ function openDb() {
         cards.createIndex("binderId", "binderId", { unique: false });
         cards.createIndex("pageId", "pageId", { unique: false });
         cards.createIndex("name", "name", { unique: false });
+      }
+      if (!d.objectStoreNames.contains("kv")) {
+        d.createObjectStore("kv", { keyPath: "key" });
       }
     };
     req.onsuccess = function () {
@@ -192,9 +195,10 @@ function scryfallGet(pathOrUrl) {
 function normalizeCard(c) {
   const face = (c.card_faces && c.card_faces[0]) || c;
   const images = c.image_uris || face.image_uris || {};
+  const fullName = c.name || face.name || "";
   return {
     scryfallId: c.id,
-    name: c.name,
+    name: fullName.split(" // ")[0],
     set: String(c.set || "").toUpperCase(),
     setName: c.set_name || "",
     collectorNumber: c.collector_number || "",
@@ -323,6 +327,1196 @@ function defaultCorners(width, height, margin) {
   ];
 }
 
+function kvGet(key) {
+  return new Promise(function (resolve, reject) {
+    if (!db || !db.objectStoreNames.contains("kv")) return resolve(null);
+    const tx = db.transaction("kv", "readonly");
+    const req = tx.objectStore("kv").get(key);
+    req.onsuccess = function () { resolve(req.result ? req.result.value : null); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+
+function kvSet(key, value) {
+  return new Promise(function (resolve, reject) {
+    if (!db || !db.objectStoreNames.contains("kv")) return resolve();
+    const tx = db.transaction("kv", "readwrite");
+    tx.objectStore("kv").put({ key: key, value: value });
+    tx.oncomplete = function () { resolve(); };
+    tx.onerror = function () { reject(tx.error); };
+  });
+}
+
+let nameCatalog = null;
+let nameCatalogPromise = null;
+
+async function getNameCatalog() {
+  if (nameCatalog) return nameCatalog;
+  if (nameCatalogPromise) return nameCatalogPromise;
+  nameCatalogPromise = (async function () {
+    try {
+      const cached = await kvGet("card-names");
+      if (cached && cached.names && cached.names.length > 1000 && cached.savedAt &&
+          Date.now() - cached.savedAt < 14 * 24 * 3600 * 1000) {
+        nameCatalog = cached.names;
+        return nameCatalog;
+      }
+    } catch (err) { /* ignore cache errors */ }
+    const data = await scryfallGet("/catalog/card-names");
+    const names = (data && data.data) || [];
+    if (names.length) {
+      nameCatalog = names;
+      try { await kvSet("card-names", { names: names, savedAt: Date.now() }); } catch (err) {}
+    }
+    return names;
+  })();
+  try {
+    return await nameCatalogPromise;
+  } finally {
+    nameCatalogPromise = null;
+  }
+}
+
+function smooth1d(arr, radius) {
+  const n = arr.length;
+  const out = new Float32Array(n);
+  const r = radius || 8;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    let c = 0;
+    const a = Math.max(0, i - r);
+    const b = Math.min(n - 1, i + r);
+    for (let j = a; j <= b; j++) { sum += arr[j]; c++; }
+    out[i] = sum / c;
+  }
+  return out;
+}
+
+function medianOf(values) {
+  const a = values.slice().sort(function (x, y) { return x - y; });
+  if (!a.length) return 0;
+  const mid = Math.floor(a.length / 2);
+  return a.length % 2 ? a[mid] : (a[mid - 1] + a[mid]) / 2;
+}
+
+function sampleImage(canvas, step) {
+  step = step || Math.max(1, Math.round(Math.max(canvas.width, canvas.height) / 900));
+  const w = canvas.width;
+  const h = canvas.height;
+  const sw = Math.max(1, Math.floor(w / step));
+  const sh = Math.max(1, Math.floor(h / step));
+  const src = canvas.getContext("2d").getImageData(0, 0, w, h).data;
+  const lum = new Float32Array(sw * sh);
+  const cf = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const sx = Math.min(w - 1, x * step);
+      const sy = Math.min(h - 1, y * step);
+      const i = (sy * w + sx) * 4;
+      const r = src[i], g = src[i + 1], b = src[i + 2];
+      lum[y * sw + x] = 0.299 * r + 0.587 * g + 0.114 * b;
+      cf[y * sw + x] = (Math.abs(r - g) + Math.abs(g - b) + Math.abs(r - b)) / 3;
+    }
+  }
+  return { lum: lum, cf: cf, sw: sw, sh: sh, step: step, width: w, height: h };
+}
+
+function colPercentile(map, sw, sh, x, p, y0, y1) {
+  const vals = [];
+  for (let y = y0; y < y1; y++) vals.push(map[y * sw + x]);
+  vals.sort(function (a, b) { return a - b; });
+  const i = Math.max(0, Math.min(vals.length - 1, Math.floor(p * (vals.length - 1))));
+  return vals[i];
+}
+
+function rowPercentile(map, sw, sh, y, p, x0, x1) {
+  const vals = [];
+  for (let x = x0; x < x1; x++) vals.push(map[y * sw + x]);
+  vals.sort(function (a, b) { return a - b; });
+  const i = Math.max(0, Math.min(vals.length - 1, Math.floor(p * (vals.length - 1))));
+  return vals[i];
+}
+
+function findValleys(score, count, minSep, lowThresh) {
+  const n = score.length;
+  const border = Math.max(8, Math.round(n * 0.06));
+  const cands = [];
+  for (let i = border; i < n - border; i++) {
+    let isMin = true;
+    const a = Math.max(border, i - 10);
+    const b = Math.min(n - border, i + 10);
+    for (let j = a; j <= b; j++) {
+      if (j !== i && score[j] < score[i]) { isMin = false; break; }
+    }
+    if (!isMin) continue;
+    let left = score[i], right = score[i];
+    for (let j = Math.max(0, i - 50); j < i; j++) if (score[j] > left) left = score[j];
+    for (let j = i; j < Math.min(n, i + 50); j++) if (score[j] > right) right = score[j];
+    const prom = Math.min(left, right) - score[i];
+    if (prom > 8 || score[i] < lowThresh) cands.push({ i: i, prom: prom, v: score[i] });
+  }
+  cands.sort(function (a, b) { return b.prom - a.prom; });
+  const picked = [];
+  for (let c = 0; c < cands.length; c++) {
+    if (picked.every(function (j) { return Math.abs(cands[c].i - j) >= minSep; })) {
+      picked.push(cands[c].i);
+    }
+    if (picked.length === count) break;
+  }
+  picked.sort(function (a, b) { return a - b; });
+  return picked;
+}
+
+function detectPageGrid(canvas, slotsPerPage) {
+  try {
+    const layout = layoutFor(slotsPerPage || 9);
+    const rows = layout.rows;
+    const cols = layout.cols;
+    const sampled = sampleImage(canvas);
+    const sw = sampled.sw, sh = sampled.sh, lum = sampled.lum, cf = sampled.cf, step = sampled.step;
+    const midY0 = Math.round(sh * 0.08);
+    const midY1 = Math.round(sh * 0.82);
+    const midX0 = Math.round(sw * 0.08);
+    const midX1 = Math.round(sw * 0.92);
+
+    const colScore = new Float32Array(sw);
+    for (let x = 0; x < sw; x++) {
+      colScore[x] = colPercentile(lum, sw, sh, x, 0.7, midY0, midY1) +
+        0.6 * colPercentile(cf, sw, sh, x, 0.6, midY0, midY1);
+    }
+    const colS = smooth1d(colScore, 10);
+    const vGaps = findValleys(colS, cols - 1, Math.round(sw * 0.12), 55);
+    if (vGaps.length !== cols - 1) return null;
+
+    const rowScore = new Float32Array(sh);
+    for (let y = 0; y < sh; y++) {
+      rowScore[y] = rowPercentile(lum, sw, sh, y, 0.75, midX0, midX1) +
+        0.6 * rowPercentile(cf, sw, sh, y, 0.6, midX0, midX1);
+    }
+    const rowS = smooth1d(rowScore, 10);
+
+    // Bedspread / wall in the background is bright across almost the whole width,
+    // including the margins. Card rows are bright only in the pocket columns.
+    const isBg = new Uint8Array(sh);
+    for (let y = 0; y < sh; y++) {
+      const margin = (rowPercentile(lum, sw, sh, y, 0.7, 0, Math.round(sw * 0.08)) +
+        rowPercentile(lum, sw, sh, y, 0.7, Math.round(sw * 0.92), sw)) / 2;
+      const full = rowPercentile(lum, sw, sh, y, 0.7, 0, sw);
+      if (full > 140 && margin > 120) isBg[y] = 1;
+    }
+
+    const hGaps = findValleys(rowS, rows - 1, Math.round(sh * 0.1), 60);
+    if (hGaps.length !== rows - 1) return null;
+
+    // Left/right outer edges: estimate from gutter spacing so a shiny zipper
+    // or binder rail is not treated as the start of the first card.
+    const firstGap = vGaps[0];
+    const lastGap = vGaps[vGaps.length - 1];
+    const gapSpan = Math.max(8, (lastGap - firstGap) / Math.max(1, cols - 2));
+    const expectedLeft = Math.round(firstGap - gapSpan);
+    const expectedRight = Math.round(lastGap + gapSpan);
+    // Brightness of a real card column (midway between the two inner gutters).
+    const midCol = Math.round((firstGap + lastGap) / 2);
+    const cardLevel = Math.max(colS[midCol], 120);
+    const cardT = cardLevel * 0.86;
+    let left = firstGap;
+    while (left > 0 && colS[left] < cardT) left--;
+    while (left > 0 && colS[left] >= cardT) left--;
+    left = Math.min(firstGap - Math.round(gapSpan * 0.5), Math.max(0, left + 1));
+    let right = lastGap;
+    while (right < sw - 1 && colS[right] < cardT) right++;
+    while (right < sw - 1 && colS[right] >= cardT) right++;
+    right = Math.max(lastGap + Math.round(gapSpan * 0.5), Math.min(sw - 1, right - 1));
+    if (left < 2 && expectedLeft > 4) left = Math.max(0, expectedLeft);
+    if (right > sw - 3 && expectedRight < sw - 4) right = Math.min(sw - 1, expectedRight);
+
+    const edgesX = [left].concat(vGaps).concat([right]);
+    const tops = [];
+    const bottoms = [];
+    for (let c = 0; c < cols; c++) {
+      const x0 = Math.round(edgesX[c] + 0.12 * (edgesX[c + 1] - edgesX[c]));
+      const x1 = Math.round(edgesX[c + 1] - 0.12 * (edgesX[c + 1] - edgesX[c]));
+      const p75 = new Float32Array(sh);
+      for (let y = 0; y < sh; y++) p75[y] = rowPercentile(lum, sw, sh, y, 0.75, x0, Math.max(x0 + 1, x1));
+      const sm = smooth1d(p75, 4);
+      let y = 0;
+      // Skip a bright table/blanket at the top, then the dark binder, then
+      // the first light strip in this column is the title bar.
+      while (y < Math.round(sh * 0.3)) {
+        const mid = rowPercentile(lum, sw, sh, y, 0.5, 0, sw);
+        if (isBg[y] || mid > 65) y++;
+        else break;
+      }
+      while (y < sh && sm[y] < 100) y++;
+      const top = Math.max(0, y - Math.round(8 / step));
+      y = sh - 1;
+      while (y > top && sm[y] < 85) y--;
+      const bottom = Math.min(sh - 1, y + Math.round(6 / step));
+      tops.push(top);
+      bottoms.push(bottom);
+    }
+    const maxB = Math.max.apply(null, bottoms);
+    const fullBottoms = bottoms.filter(function (b) { return b >= maxB * 0.82; });
+    const useBottom = Math.round(medianOf(fullBottoms.length ? fullBottoms : bottoms));
+    const useTop = Math.round(medianOf(tops));
+    // Per-column tops keep perspective; bottoms of short (empty) columns are extrapolated.
+    for (let c = 0; c < cols; c++) {
+      if (bottoms[c] < useBottom * 0.82) bottoms[c] = useBottom;
+      if (Math.abs(tops[c] - useTop) > sh * 0.12) tops[c] = useTop;
+    }
+
+    // Slight outward pad so titles are not sitting on the line.
+    const padX = Math.max(2, Math.round(4 / step));
+    const padY = Math.max(2, Math.round(6 / step));
+    const corners = [
+      { x: Math.max(0, (left - padX) * step), y: Math.max(0, (tops[0] - padY) * step) },
+      { x: Math.min(sampled.width, (right + padX) * step), y: Math.max(0, (tops[tops.length - 1] - padY) * step) },
+      { x: Math.min(sampled.width, (right + padX) * step), y: Math.min(sampled.height, (bottoms[bottoms.length - 1] + padY) * step) },
+      { x: Math.max(0, (left - padX) * step), y: Math.min(sampled.height, (bottoms[0] + padY) * step) },
+    ];
+
+    // Confidence: cells should look roughly card-shaped.
+    const cellW = (corners[1].x - corners[0].x) / cols;
+    const cellH = (corners[3].y - corners[0].y) / rows;
+    const aspect = cellW / cellH;
+    if (aspect < 0.45 || aspect > 1.05) return null;
+    if (cellW < 40 || cellH < 50) return null;
+    return corners;
+  } catch (err) {
+    return null;
+  }
+}
+
+function cropCanvas(src, rect) {
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(rect.w));
+  c.height = Math.max(1, Math.round(rect.h));
+  c.getContext("2d").drawImage(src, rect.x, rect.y, rect.w, rect.h, 0, 0, c.width, c.height);
+  return c;
+}
+
+function innerCardBounds(cardCanvas) {
+  const w = cardCanvas.width;
+  const h = cardCanvas.height;
+  const step = Math.max(1, Math.round(Math.min(w, h) / 120));
+  const ctx = cardCanvas.getContext("2d");
+  const img = ctx.getImageData(0, 0, w, h);
+  const colCard = new Float32Array(Math.ceil(w / step));
+  const rowCard = new Float32Array(Math.ceil(h / step));
+  const nw = colCard.length, nh = rowCard.length;
+  const colN = new Float32Array(nw);
+  const rowN = new Float32Array(nh);
+  for (let y = 0; y < h; y += step) {
+    const ry = Math.floor(y / step);
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = (Math.abs(r - g) + Math.abs(g - b) + Math.abs(r - b)) / 3;
+      // Binder vinyl is dark and grey. A bright bedspread is light but greyish
+      // and sits at the crop edge — we trim it separately.
+      const isCard = (lum > 72 && sat > 10) || sat > 20 || (lum > 90 && lum < 200);
+      const cx = Math.floor(x / step);
+      if (isCard) { colCard[cx]++; rowCard[ry]++; }
+      colN[cx]++; rowN[ry]++;
+    }
+  }
+  function span(frac, n, minKeep) {
+    let a = 0, b = n - 1;
+    while (a < n && frac[a] < minKeep) a++;
+    while (b > a && frac[b] < minKeep) b--;
+    return { a: a, b: b };
+  }
+  const colF = new Float32Array(nw);
+  const rowF = new Float32Array(nh);
+  for (let i = 0; i < nw; i++) colF[i] = colN[i] ? colCard[i] / colN[i] : 0;
+  for (let i = 0; i < nh; i++) rowF[i] = rowN[i] ? rowCard[i] / rowN[i] : 0;
+  const cs = span(colF, nw, 0.28);
+  const rs = span(rowF, nh, 0.28);
+  if (cs.b - cs.a < nw * 0.45 || rs.b - rs.a < nh * 0.45) return null;
+  let rect = {
+    x: cs.a * step,
+    y: rs.a * step,
+    w: Math.min(w, (cs.b + 1) * step) - cs.a * step,
+    h: Math.min(h, (rs.b + 1) * step) - rs.a * step,
+  };
+  // Trim a bright blanket/table that spans the whole top of the crop.
+  const img2 = cardCanvas.getContext("2d").getImageData(rect.x, rect.y, rect.w, Math.min(rect.h, Math.round(h * 0.25)));
+  let trimY = 0;
+  const rowW = rect.w;
+  const maxTrim = Math.round(rect.h * 0.22);
+  for (let y = 0; y < maxTrim; y += 2) {
+    let left = 0, right = 0, n = 0;
+    const edge = Math.max(4, Math.round(rowW * 0.12));
+    for (let x = 0; x < rowW; x += 2) {
+      const i = (y * rowW + x) * 4;
+      if (i + 2 >= img2.data.length) continue;
+      const lum = 0.299 * img2.data[i] + 0.587 * img2.data[i + 1] + 0.114 * img2.data[i + 2];
+      if (x < edge) left += lum;
+      else if (x > rowW - edge) right += lum;
+      n++;
+    }
+    const leftM = left / Math.max(1, edge / 2);
+    const rightM = right / Math.max(1, edge / 2);
+    if (leftM > 90 || rightM > 110) trimY = y + 2;
+    else break;
+  }
+  const maxTopTrim = Math.round(h * 0.08);
+  if (rs.a * step > maxTopTrim) {
+    rect.y = 0;
+    rect.h = Math.min(h, (rs.b + 1) * step);
+  }
+  if (trimY > 4) {
+    const typ = Math.min(trimY, maxTopTrim);
+    rect.y += typ;
+    rect.h -= typ;
+  }
+  if (rect.w < w * 0.55 || rect.h < h * 0.5) return null;
+  // If the pocket crop still contains a neighbor card, a dark vertical gutter
+  // sits between them. Keep the larger side.
+  rect = trimVerticalGutters(cardCanvas, rect);
+  if (rect.w < w * 0.45 || rect.h < h * 0.45) return null;
+  return rect;
+}
+
+function trimVerticalGutters(cardCanvas, rect) {
+  const w = cardCanvas.width;
+  const h = cardCanvas.height;
+  const ctx = cardCanvas.getContext("2d");
+  const img = ctx.getImageData(0, 0, w, h);
+  const col = new Float32Array(w);
+  const y0 = Math.round(h * 0.18);
+  const y1 = Math.round(h * 0.82);
+  for (let x = 0; x < w; x++) {
+    let s = 0, n = 0;
+    for (let y = y0; y < y1; y += 2) {
+      const i = (y * w + x) * 4;
+      s += 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
+      n++;
+    }
+    col[x] = n ? s / n : 0;
+  }
+  const sm = new Float32Array(w);
+  const k = 5;
+  for (let x = 0; x < w; x++) {
+    let s = 0, n = 0;
+    for (let i = x - k; i <= x + k; i++) {
+      if (i >= 0 && i < w) { s += col[i]; n++; }
+    }
+    sm[x] = s / n;
+  }
+  function valley(x0, x1, lookRight) {
+    let best = -1, bestV = 1e9;
+    for (let x = x0; x < x1; x++) {
+      if (sm[x] < bestV) { bestV = sm[x]; best = x; }
+    }
+    if (best < 0) return -1;
+    const inner = lookRight
+      ? Math.min(w - 1, best + Math.round(w * 0.12))
+      : Math.max(0, best - Math.round(w * 0.12));
+    if (bestV < 85 && sm[inner] > bestV + 22) return best;
+    return -1;
+  }
+  const leftV = valley(Math.round(w * 0.03), Math.round(w * 0.42), true);
+  const rightV = valley(Math.round(w * 0.58), Math.round(w * 0.97), false);
+  let x = rect.x, r = rect.x + rect.w;
+  if (leftV > 0 && leftV > x && (r - (leftV + 3)) >= w * 0.45) x = leftV + 3;
+  if (rightV > 0 && rightV < r && (rightV - 3 - x) >= w * 0.45) r = rightV - 3;
+  return { x: x, y: rect.y, w: r - x, h: rect.h };
+}
+
+function looksEmpty(cardCanvas) {
+  const ctx = cardCanvas.getContext("2d");
+  const w = cardCanvas.width;
+  const h = cardCanvas.height;
+  const img = ctx.getImageData(0, 0, w, h);
+  let sum = 0, sum2 = 0, satSum = 0, lightRows = 0, n = 0;
+  const step = 6;
+  const rowLight = new Float32Array(h);
+  const rowCount = new Float32Array(h);
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const r = img.data[i], g = img.data[i + 1], b = img.data[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = (Math.abs(r - g) + Math.abs(g - b) + Math.abs(r - b)) / 3;
+      sum += lum;
+      sum2 += lum * lum;
+      satSum += sat;
+      rowLight[y] += lum > 130 ? 1 : 0;
+      rowCount[y]++;
+      n++;
+    }
+  }
+  const mean = sum / n;
+  const variance = sum2 / n - mean * mean;
+  const sat = satSum / n;
+  // A title or type bar is a light horizontal strip. Empty vinyl has none.
+  for (let y = 0; y < h; y += step) {
+    if (rowCount[y] && rowLight[y] / rowCount[y] > 0.45) lightRows++;
+  }
+  if (sat < 14 && mean < 90 && lightRows <= 1) return true;
+  if (variance < 70 && mean < 50) return true;
+  return false;
+}
+
+function preprocessBand(srcCanvas, sx, sy, sw, sh, mode) {
+  const scale = 5;
+  const pad = 18;
+  const out = document.createElement("canvas");
+  out.width = Math.max(8, Math.round(sw * scale) + pad * 2);
+  out.height = Math.max(8, Math.round(sh * scale) + pad * 2);
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = mode === "invert" ? "#000000" : "#ffffff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(srcCanvas, sx, sy, sw, sh, pad, pad, sw * scale, sh * scale);
+  const img = ctx.getImageData(0, 0, out.width, out.height);
+  const d = img.data;
+  let min = 255, max = 0;
+  const gray = new Float32Array(d.length / 4);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    let g;
+    if (mode === "min") g = Math.min(d[i], d[i + 1], d[i + 2]); // dampens rainbow foil
+    else g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    // crush specular glare
+    if (g > 230) g = 230;
+    gray[p] = g;
+    if (g < min) min = g;
+    if (g > max) max = g;
+  }
+  const range = Math.max(1, max - min);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    let v = (gray[p] - min) / range;
+    v = Math.pow(Math.max(0, Math.min(1, v)), mode === "harsh" ? 0.7 : 0.9);
+    if (mode === "thresh") v = v > 0.55 ? 1 : 0;
+    if (mode === "invert") v = 1 - v;
+    v = v * 255;
+    d[i] = d[i + 1] = d[i + 2] = v;
+    d[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return out;
+}
+
+function findLightBands(cardCanvas, y0Rel, y1Rel, minWidthRel) {
+  const w = cardCanvas.width;
+  const h = cardCanvas.height;
+  const y0 = Math.max(0, Math.round(h * y0Rel));
+  const y1 = Math.min(h, Math.round(h * y1Rel));
+  const ctx = cardCanvas.getContext("2d");
+  const img = ctx.getImageData(0, y0, w, Math.max(1, y1 - y0));
+  const row = new Float32Array(img.height);
+  for (let y = 0; y < img.height; y++) {
+    let sum = 0, n = 0;
+    const x0 = Math.round(w * 0.16);
+    const x1 = Math.round(w * 0.88);
+    for (let x = x0; x < x1; x++) {
+      const i = (y * w + x) * 4;
+      sum += 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
+      n++;
+    }
+    row[y] = n ? sum / n : 0;
+  }
+  const sorted = Array.prototype.slice.call(row).sort(function (a, b) { return a - b; });
+  const med = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+  const peak = sorted.length ? sorted[sorted.length - 1] : 0;
+  const hi = med + Math.max(10, 0.28 * (peak - med));
+  const lo = med + Math.max(5, 0.12 * (peak - med));
+  const bands = [];
+  let i = 0;
+  while (i < row.length) {
+    if (row[i] < hi) { i++; continue; }
+    let j = i, acc = 0;
+    while (j < row.length && row[j] >= lo) { acc += row[j]; j++; }
+    const height = j - i;
+    if (height >= Math.max(4, h * 0.015) && height <= h * 0.12) {
+      bands.push({
+        x: Math.round(w * 0.04),
+        y: y0 + i,
+        w: Math.round(w * 0.8),
+        h: height,
+        mean: acc / height,
+      });
+    }
+    i = Math.max(i + 1, j);
+  }
+  bands.sort(function (a, b) { return b.mean - a.mean || a.y - b.y; });
+  return bands;
+}
+
+function titleStripCanvas(cardCanvas) {
+  const bands = findLightBands(cardCanvas, 0.0, 0.22);
+  const band = bands[0];
+  if (band) return preprocessBand(cardCanvas, band.x, band.y, band.w, band.h, "min");
+  const x = Math.round(cardCanvas.width * 0.04);
+  const y = Math.round(cardCanvas.height * 0.03);
+  const sw = Math.round(cardCanvas.width * 0.78);
+  const sh = Math.max(10, Math.round(cardCanvas.height * 0.08));
+  return preprocessBand(cardCanvas, x, y, sw, sh, "min");
+}
+
+function bandWindows(cardCanvas) {
+  const w = cardCanvas.width;
+  const h = cardCanvas.height;
+  const out = [];
+  function add(xRel, yRel, wRel, hRel, tag) {
+    const x = Math.round(w * xRel), y = Math.round(h * yRel);
+    const bw = Math.round(w * wRel), bh = Math.max(8, Math.round(h * hRel));
+    if (y + bh <= h && x + bw <= w) out.push({ x: x, y: y, w: bw, h: bh, tag: tag });
+  }
+  // Fixed title guesses, plus any detected light bars near the top and mid-card.
+  add(0.08, 0.01, 0.84, 0.08, "title");
+  add(0.08, 0.04, 0.84, 0.09, "title");
+  add(0.08, 0.08, 0.84, 0.09, "title");
+  add(0.08, 0.12, 0.84, 0.09, "title");
+  add(0.08, 0.16, 0.84, 0.08, "title");
+  findLightBands(cardCanvas, 0.0, 0.38).slice(0, 3).forEach(function (b) {
+    out.push({ x: Math.round(w * 0.08), y: Math.max(0, b.y - 3), w: Math.round(w * 0.84), h: b.h + 6, tag: "title-auto" });
+  });
+  findLightBands(cardCanvas, 0.40, 0.72).slice(0, 3).forEach(function (b) {
+    out.push({ x: Math.round(w * 0.06), y: Math.max(0, b.y - 3), w: Math.round(w * 0.88), h: Math.max(b.h + 6, Math.round(h * 0.055)), tag: "type-auto" });
+  });
+  add(0.06, 0.46, 0.88, 0.08, "type");
+  add(0.06, 0.51, 0.88, 0.08, "type");
+  add(0.06, 0.56, 0.88, 0.08, "type");
+  add(0.06, 0.61, 0.88, 0.08, "type");
+  add(0.03, 0.80, 0.92, 0.10, "footer");
+  add(0.03, 0.86, 0.92, 0.10, "footer");
+  add(0.02, 0.88, 0.58, 0.11, "footer");
+  add(0.08, 0.00, 0.84, 0.10, "title");
+  return out;
+}
+
+function parseTypeLine(text) {
+  const s = String(text || "").replace(/[—–−:=]/g, "-").replace(/\s+/g, " ").trim();
+  const m = s.match(/w[aeiou]?lker\s*-*\s*([A-Za-z][A-Za-z']{2,})/i) ||
+    s.match(/plan[es]{0,2}w[a-z]{0,10}\s*-*\s*([A-Za-z][A-Za-z']{2,})/i) ||
+    s.match(/legendary\s+planeswalker\s*-*\s*([A-Za-z][A-Za-z']{2,})/i) ||
+    s.match(/legendary\s+creature\s*-*\s*([A-Za-z][A-Za-z']{2,})/i) ||
+    s.match(/plan[a-z]*\b[^A-Za-z]{0,10}([A-Za-z][A-Za-z']{3,})\s*$/i);
+  if (!m) return "";
+  const name = m[1].replace(/^[0-9]+/, "");
+  if (/^(the|and|you|target|another|with|from|this|that|into|then|when|card|cards|player|opponent|creature|instant|sorcery|enchantment|artifact|land)$/i.test(name)) return "";
+  return name;
+}
+
+function parseSetHints(text) {
+  const s = String(text || "").toUpperCase();
+  const hints = [];
+  let setCode = "";
+  const set = s.match(/\b([A-Z0-9]{3})\s*[•.\s-]*EN\b/) || s.match(/\b(MED|SLD|MP2|MPS|EXP|MS2|MS3)\b/);
+  if (set) setCode = set[1];
+  const num = s.match(/\b([A-Z]{1,3}\d{1,3})\s*\/\s*0*(\d{1,3})\b/) || s.match(/\b(WS\d{1,3})\b/);
+  if (setCode && num) hints.push({ set: setCode, collector: num[1] });
+  else if (setCode) hints.push({ set: setCode });
+  else if (num) hints.push({ collector: num[1] });
+  return hints;
+}
+
+async function lookupBySetHint(texts) {
+  const hints = [];
+  (texts || []).forEach(function (t) {
+    const list = parseSetHints(typeof t === "string" ? t : (t && t.text) || "");
+    list.forEach(function (h) { hints.push(h); });
+  });
+  for (let i = 0; i < hints.length; i++) {
+    const h = hints[i];
+    if (!h.set || !h.collector) continue;
+    try {
+      const card = await scryfallGet("/cards/" + encodeURIComponent(h.set.toLowerCase()) + "/" + encodeURIComponent(h.collector));
+      if (card && card.name) return normalizeCard(card);
+    } catch (err) { /* try next hint */ }
+  }
+  return null;
+}
+
+async function lookupByOracle(texts) {
+  function queries(list) {
+    const out = [];
+    const seen = {};
+    (list || []).forEach(function (t) {
+      const s = String((t && t.text) || t || "").replace(/[^A-Za-z0-9 ']/g, " ").replace(/\s+/g, " ").trim();
+      const words = s.split(" ").filter(function (w) { return w.length >= 2; });
+      let start = 0;
+      while (start < words.length && words[start].length < 4) start++;
+      if (words.length - start < 4) return;
+      const q = words.slice(start, start + 7).join(" ");
+      if (q.length < 16) return;
+      if (!/\b(untap|tap|destroy|exile|draw|discard|search|create|return|prevent|deal|deals|counter|gain|loses|shuffle|look|put|cast|copy|become|becomes)\b/i.test(q)) return;
+      if (/base power|and tough|search your library|shuffle your library|you may put that card/i.test(q)) return;
+      const key = q.toLowerCase();
+      if (seen[key]) return;
+      seen[key] = 1;
+      out.push(q);
+    });
+    return out;
+  }
+  const qs = queries(texts);
+  const blob = (texts || []).map(function (t) { return String((t && t.text) || t || "").toLowerCase(); }).join(" ");
+  const extra = [];
+  if (/untap/.test(blob) && /artifact/.test(blob)) {
+    qs.unshift("Untap up to two target artifacts");
+    extra.push('o:"Untap up to two" o:artifact');
+  } else if (/untap/.test(blob) && /up to two/.test(blob)) {
+    extra.push('o:"Untap up to two" o:artifact');
+  }
+  const searches = extra.concat(qs.map(function (q) { return 'o:"' + q + '"'; }));
+  for (let i = 0; i < searches.length && i < 5; i++) {
+    try {
+      const res = await scryfallGet("/cards/search?q=" + encodeURIComponent(searches[i]) + "&unique=cards");
+      if (!res || !res.data || !res.data.length) continue;
+      const unique = [];
+      const seen = {};
+      res.data.forEach(function (c) {
+        if (!c.name || seen[c.name]) return;
+        seen[c.name] = 1;
+        unique.push(c);
+      });
+      if (unique.length === 1) return normalizeCard(unique[0]);
+    } catch (err) { /* try next phrase */ }
+  }
+  return null;
+}
+
+async function pickPrinting(card, cropCanvas, setHint) {
+  if (!card || !card.name) return card;
+  const want = String(setHint || "").toLowerCase();
+  if (want && card.set && card.set.toLowerCase() === want) return card;
+  try {
+    const prints = await fetchPrints(card.name);
+    if (!prints.length) return card;
+    if (want) {
+      const same = prints.filter(function (p) { return p.set && p.set.toLowerCase() === want; });
+      if (same.length === 1) return Object.assign({}, card, same[0], { matchScore: card.matchScore });
+      if (same.length > 1 && cropCanvas) {
+        const picked = await visualPick(cropCanvas, same);
+        if (picked) return Object.assign({}, card, picked, { matchScore: card.matchScore });
+      }
+      if (same.length) return Object.assign({}, card, same[0], { matchScore: card.matchScore });
+    }
+    // Skip an unbounded visual hunt over printings — it burns the Scryfall
+    // rate limit and often mis-picks foil photos anyway. The user can confirm the set.
+  } catch (err) { /* keep the original printing */ }
+  return card;
+}
+
+function nameTokens(s) {
+  const stop = {
+    the: 1, and: 1, for: 1, of: 1, to: 1, in: 1, is: 1, it: 1, or: 1, an: 1,
+    at: 1, by: 1, on: 1, as: 1, be: 1, we: 1, my: 1, me: 1, if: 1, do: 1, no: 1, so: 1, up: 1,
+  };
+  const out = String(s || "")
+    .replace(/[//,]/g, " ")
+    .split(/\s+/)
+    .map(function (w) { return compactName(w); })
+    .filter(function (w) { return w.length >= 2 && !/^[0-9]+$/.test(w) && !stop[w]; });
+  // Keep 2-letter fragments only when the query also has a longer word ("ol Ring").
+  if (!out.some(function (w) { return w.length >= 4; })) {
+    return out.filter(function (w) { return w.length >= 3; });
+  }
+  return out;
+}
+
+function catalogMatches(query, names, limit) {
+  const q = compactName(query);
+  const qTokens = nameTokens(query);
+  if (!q || q.length < 4 || !names || !names.length) return [];
+  const hits = [];
+  const maxD = Math.max(2, Math.ceil(q.length * 0.3));
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const main = name.split(" // ")[0];
+    const c = compactName(main);
+    if (!c) continue;
+    let score = -1;
+    if (c === q) score = 100;
+    else if (c.indexOf(q) === 0 && q.length >= 6) score = 90;
+    else if (c.indexOf(q) !== -1 && q.length >= Math.max(8, c.length * 0.6)) score = 84;
+    else if (q.indexOf(c) !== -1 && c.length >= Math.max(8, q.length * 0.7)) score = 82;
+    else if (Math.abs(c.length - q.length) <= maxD && q.length >= 7) {
+      const d = levenshtein(q, c);
+      if (d <= maxD) score = 80 - d * 4;
+    }
+    if (qTokens.length) {
+      const nTokens = nameTokens(main);
+      let matched = 0;
+      let tokScore = 0;
+      let longestQt = 0;
+      for (let qi = 0; qi < qTokens.length; qi++) {
+        const qt = qTokens[qi];
+        let best = 0;
+        const qLetters = qt.replace(/[0-9]/g, "");
+        for (let ni = 0; ni < nTokens.length; ni++) {
+          const nt = nTokens[ni];
+          const nLetters = nt.replace(/[0-9]/g, "");
+          if (nt === qt || (qLetters && nLetters === qLetters)) best = Math.max(best, qt.length >= 5 ? 8 : 6);
+          else if (qt.length >= 4 && nt.length >= 4 && (nt.indexOf(qt) !== -1 || qt.indexOf(nt) !== -1) && Math.min(qt.length, nt.length) >= Math.max(qt.length, nt.length) * 0.75) best = Math.max(best, 5);
+          else if (qLetters.length >= 4 && nLetters.length >= 4 && (nLetters.indexOf(qLetters) !== -1 || qLetters.indexOf(nLetters) !== -1) && Math.min(qLetters.length, nLetters.length) >= Math.max(qLetters.length, nLetters.length) * 0.75) best = Math.max(best, 5);
+          else if (qt.length === 2 && nt.length === 3 && ni === 0 && levenshtein(qt, nt) === 1) best = Math.max(best, 5);
+          else if (qt.length === 3 && nt.length === 4 && ni === 0 && levenshtein(qt, nt) === 1) best = Math.max(best, 5);
+          else if (qt.length >= 4 && nt.length >= 4 && Math.abs(nt.length - qt.length) <= 2) {
+            const d = Math.min(levenshtein(qt, nt), levenshtein(qLetters, nLetters) || 99);
+            const allow = Math.max(1, Math.floor(Math.max(qt.length, qLetters.length) * 0.34));
+            if (d <= allow) {
+              const typoPts = (qt.length >= 6 && d <= 1) ? 8 : (qt.length >= 8 ? Math.max(5, 8 - d) : Math.max(3, 5 - d));
+              best = Math.max(best, typoPts);
+            }
+            else if (d === 1 && Math.min(qt.length, nt.length) >= 4 && ni === 0) best = Math.max(best, 4);
+            else if (d === 2 && Math.min(qt.length, nt.length) >= 6 && ni === 0) best = Math.max(best, 3);
+          }
+        }
+        if (best) {
+          matched++;
+          tokScore += best;
+          if (best >= 5 && qt.length > longestQt) longestQt = qt.length;
+        }
+      }
+      // Need two token hits, or one long distinctive token, before we trust this.
+      const strong = matched >= 2 ||
+        (matched === 1 && qTokens.length === 1 && tokScore >= 8) ||
+        (matched === 1 && longestQt >= 8 && tokScore >= 5) ||
+        (matched === 1 && longestQt >= 6 && tokScore >= 7 && qTokens.length <= 2);
+      if (strong) score = Math.max(score, 60 + tokScore + matched * 4);
+      if (strong && qTokens.indexOf("of") === -1 && nTokens.indexOf("of") !== -1 && nTokens.length >= 4) score -= 12;
+      // Prefer the shorter name when the query doesn't support extra words
+      // ("Tarmogoyf" over "Tarmogoyf Nest", "Jace, the Mind Sculptor" over a different Jace).
+      if (strong && nTokens.length > qTokens.length) {
+        let extra = 0;
+        nTokens.forEach(function (nt) {
+          if (nt === "of" || nt === "the") return;
+          const covered = qTokens.some(function (qt) {
+            if (qt === nt) return true;
+            if (qt.length >= 4 && nt.length >= 4 && Math.abs(nt.length - qt.length) <= 2 && levenshtein(qt, nt) <= 2) return true;
+            return false;
+          });
+          if (!covered) extra++;
+        });
+        if (extra) score -= extra * 8;
+      }
+      // A lone short word ("Seeker", "Dragon") is shared by many cards.
+      if (strong && matched === 1 && longestQt < 8) score = Math.min(score, 68);
+    }
+    if (score >= 60) hits.push({ name: name, score: score });
+  }
+  hits.sort(function (a, b) { return b.score - a.score; });
+  const uniq = [];
+  const seen = {};
+  for (let i = 0; i < hits.length; i++) {
+    if (seen[hits[i].name]) continue;
+    seen[hits[i].name] = 1;
+    uniq.push(hits[i]);
+    if (uniq.length >= (limit || 8)) break;
+  }
+  return uniq;
+}
+
+function typeLineCandidates(subtype, names, limit) {
+  if (!subtype) return [];
+  const key = compactName(subtype);
+  if (key.length < 3) return [];
+  const hits = [];
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const c = compactName(name.split(" // ")[0]);
+    // "Nahiri, the Harbinger" starts with Nahiri; "Nicol Bolas, Dragon-God" starts with Nicol, not Bolas.
+    // Also accept ", … Bolas" last-name form for multi-word names.
+    const first = compactName(name.split(",")[0]);
+    const parts = name.split(/[\s,]+/);
+    const last = compactName(parts[0] && parts[0][0] === parts[0][0].toUpperCase() ? parts[0] : "");
+    const tokens = parts.map(function (p) { return compactName(p); }).filter(Boolean);
+    let hit = false;
+    if (key.length >= 4) {
+      hit = first === key || c.indexOf(key) === 0 || tokens.indexOf(key) !== -1;
+      if (!hit) {
+        if (levenshtein(key, first) <= 1) hit = true;
+        else {
+          for (let ti = 0; ti < tokens.length; ti++) {
+            if (tokens[ti].length >= 4 && levenshtein(key, tokens[ti]) <= 1) { hit = true; break; }
+          }
+        }
+      }
+    } else if (key.length === 3) {
+      // "ice" after a garbled "Planeswalker — Jace". Require a 4-letter first name
+      // so we do not also hit "Ace, …".
+      if (first.length === 4 && levenshtein(key, first) === 1) hit = true;
+    }
+    if (hit) {
+      const ofForm = tokens.indexOf("of") !== -1 && tokens[tokens.length - 1] === key;
+      const firstWord = tokens[0] === key || first === key;
+      const secondWord = tokens.length > 1 && tokens[1] === key;
+      let score = 84;
+      if (firstWord) score = 94;
+      else if (secondWord && !ofForm) score = 92;
+      else if (ofForm) score = 70;
+      else if (tokens[tokens.length - 1] === key) score = 82;
+      if (key !== first && tokens.indexOf(key) === -1 && levenshtein(key, first) > 1) score -= 4;
+      hits.push({ name: name, score: score });
+    }
+  }
+  hits.sort(function (a, b) { return b.score - a.score; });
+  return hits.slice(0, limit || 10);
+}
+
+function dHash(canvas) {
+  const size = 16;
+  const c = document.createElement("canvas");
+  c.width = size + 1;
+  c.height = size;
+  const ctx = c.getContext("2d");
+  ctx.filter = "grayscale(1)";
+  ctx.drawImage(canvas, 0, 0, c.width, c.height);
+  const data = ctx.getImageData(0, 0, c.width, c.height).data;
+  const bits = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * (size + 1) + x) * 4;
+      const j = (y * (size + 1) + x + 1) * 4;
+      bits.push(data[i] < data[j] ? 1 : 0);
+    }
+  }
+  return bits;
+}
+
+function hamming(a, b) {
+  if (!a || !b || a.length !== b.length) return 999;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+  return d;
+}
+
+async function hashFromUrl(url) {
+  try {
+    const img = await loadImageUrl(url);
+    return dHash(img);
+  } catch (err) {
+    return null;
+  }
+}
+
+async function visualPick(cardImage, candidates) {
+  if (!candidates.length) return null;
+  const cropHash = dHash(cardImage);
+  // Also hash the art window, which is more stable than a foil title bar.
+  const art = cropCanvas(cardImage, {
+    x: Math.round(cardImage.width * 0.08),
+    y: Math.round(cardImage.height * 0.18),
+    w: Math.round(cardImage.width * 0.84),
+    h: Math.round(cardImage.height * 0.36),
+  });
+  const artHash = dHash(art);
+  let best = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const cand = candidates[i];
+    if (!cand.imageSmall && !cand.imageUrl) {
+      try {
+        const card = await scryfallGet("/cards/named?exact=" + encodeURIComponent(cand.name));
+        if (card) Object.assign(cand, normalizeCard(card));
+      } catch (err) { continue; }
+    }
+    const url = cand.imageSmall || cand.imageUrl;
+    if (!url) continue;
+    const h = await hashFromUrl(url);
+    if (!h) continue;
+    const dist = Math.min(hamming(cropHash, h), hamming(artHash, h) + 2);
+    cand.visualDist = dist;
+    if (!best || dist < best.visualDist) best = cand;
+  }
+  return best;
+}
+
+async function ocrBand(worker, canvas, sx, sy, sw, sh, psm) {
+  const modes = ["min", "normal", "thresh"];
+  const texts = [];
+  if (psm) {
+    try { await worker.setParameters({ tessedit_pageseg_mode: String(psm) }); } catch (err) {}
+  }
+  for (let i = 0; i < modes.length; i++) {
+    const band = preprocessBand(canvas, sx, sy, sw, sh, modes[i]);
+    try {
+      const result = await worker.recognize(band);
+      const raw = result && result.data ? result.data.text : "";
+      const text = cleanOcr(raw);
+      const conf = result && result.data ? result.data.confidence || 0 : 0;
+      if (text && text.length >= 2) texts.push({ text: text, raw: raw, confidence: conf, mode: modes[i] });
+    } catch (err) { /* try next mode */ }
+  }
+  if (psm) {
+    try { await worker.setParameters({ tessedit_pageseg_mode: "7" }); } catch (err) {}
+  }
+  texts.sort(function (a, b) { return b.confidence - a.confidence || b.text.length - a.text.length; });
+  return texts;
+}
+
+async function readCardSignals(cardCanvas) {
+  const worker = await getTessWorker();
+  const windows = bandWindows(cardCanvas);
+  const signals = { titles: [], types: [], footers: [], allText: [] };
+  // Limit work: at most ~8 windows, 3 modes each would be slow. Prioritize auto bands + a couple of fixed ones.
+  const picked = [];
+  const seen = {};
+  function take(tag, max) {
+    let n = 0;
+    windows.forEach(function (w) {
+      if (n >= max) return;
+      if (w.tag.indexOf(tag) !== 0) return;
+      const key = w.tag + "-" + w.y + "-" + w.h;
+      if (seen[key]) return;
+      seen[key] = 1;
+      picked.push(w);
+      n++;
+    });
+  }
+  take("title-auto", 3);
+  take("title", 5);
+  take("type-auto", 3);
+  take("type", 3);
+  take("footer", 2);
+  const cw = cardCanvas.width, ch = cardCanvas.height;
+  picked.push({ x: Math.round(cw * 0.07), y: 0, w: Math.round(cw * 0.86), h: Math.max(16, Math.round(ch * 0.18)), tag: "title-block" });
+  picked.push({ x: Math.round(cw * 0.05), y: Math.round(ch * 0.42), w: Math.round(cw * 0.90), h: Math.max(16, Math.round(ch * 0.16)), tag: "type-block" });
+  for (let i = 0; i < picked.length; i++) {
+    const w = picked[i];
+    const psm = w.tag.indexOf("block") !== -1 ? "6" : null;
+    const texts = await ocrBand(worker, cardCanvas, w.x, w.y, w.w, w.h, psm);
+    texts.forEach(function (t) {
+      t.tag = w.tag;
+      signals.allText.push(t);
+      if (w.tag.indexOf("title") === 0) signals.titles.push(t);
+      else if (w.tag.indexOf("type") === 0) signals.types.push(t);
+      else signals.footers.push(t);
+    });
+  }
+  return signals;
+}
+
+async function identifyFromSignals(signals, cropCanvas) {
+  const names = await getNameCatalog();
+  const scored = {};
+  function addHits(hits, weight) {
+    hits.forEach(function (h) {
+      const cur = scored[h.name] || { name: h.name, score: 0, why: [] };
+      const next = h.score * weight;
+      // Type-line evidence (weight 1.2) can add to a title hit. Repeated
+      // title windows of the same name should not stack.
+      if (weight >= 1.15 && cur.score && next >= 1) cur.score += next;
+      else cur.score = Math.max(cur.score, next);
+      scored[h.name] = cur;
+    });
+  }
+  signals.titles.forEach(function (t) {
+    addHits(catalogMatches(t.text, names, 8), 1);
+    queryVariants(t.text).forEach(function (v) { addHits(catalogMatches(v, names, 6), 0.8); });
+  });
+  signals.types.forEach(function (t) {
+    const looksRules = /untap |deals |target |you may |draw |destroy |search your/i.test(t.text);
+    const looksType = /plan[es]{0,2}w|legendary/i.test(t.text) && !looksRules;
+    const sub = looksRules ? "" : parseTypeLine(t.text);
+    if (sub) addHits(typeLineCandidates(sub, names, 10), 1.2);
+  });
+  signals.allText.forEach(function (t) {
+    if (!t.text || t.text.length < 8) return;
+    if (/deals |target |you may |draw |untap |with base|and tough|power and|search your|shuffle your/i.test(t.text) && !/planeswalker|legendary/i.test(t.text)) return;
+    const sub = parseTypeLine(t.text);
+    if (sub) addHits(typeLineCandidates(sub, names, 8), 1);
+    // Do not catalog-match rules or footer junk; those false-positive too easily.
+  });
+
+  // If the title starts with one name and the type line has a subtype, prefer cards that have both.
+  const titleWords = [];
+  (signals.titles || []).forEach(function (t) {
+    nameTokens(t.text).forEach(function (w) { if (w.length >= 5) titleWords.push(w); });
+  });
+  const subtypes = [];
+  (signals.types || []).forEach(function (t) {
+    const sub = parseTypeLine(t.text);
+    if (sub) subtypes.push(compactName(sub));
+  });
+  if (titleWords.length && subtypes.length) {
+    Object.keys(scored).forEach(function (name) {
+      const c = compactName(name);
+      const toks = nameTokens(name);
+      const hasTitle = titleWords.some(function (w) { return c.indexOf(w) !== -1 || toks.indexOf(w) !== -1; });
+      const hasSub = subtypes.some(function (s) { return c.indexOf(s) !== -1 || toks.indexOf(s) !== -1 || (s.length >= 4 && toks.some(function (tk) { return levenshtein(s, tk) <= 1; })); });
+      if (hasTitle && hasSub) scored[name].score += 30;
+    });
+  }
+  if (subtypes.length) {
+    Object.keys(scored).forEach(function (name) {
+      if (name.indexOf(",") !== -1) scored[name].score += 10;
+      else if (nameTokens(name).length <= 2) scored[name].score -= 16;
+    });
+  }
+  const titleBlob = (signals.titles || []).map(function (t) { return compactName(t.text); }).join(" ");
+  Object.keys(scored).forEach(function (name) {
+    const toks = nameTokens(name).filter(function (w) { return w.length >= 4; });
+    if (toks.length < 2) return;
+    let hits = 0;
+    toks.forEach(function (tok) {
+      if (titleBlob.indexOf(tok) !== -1) hits++;
+    });
+    // Require two distinctive words so "Sarkhan" alone cannot promote "Sarkhan Vol",
+    // and "paradise" alone cannot promote "Gift of Paradise".
+    if (hits === toks.length) scored[name].score += 28;
+    else if (hits >= 2) scored[name].score += 16;
+  });
+  if (subtypes.indexOf("bolas") !== -1 && /drag/.test(titleBlob) && /god/.test(titleBlob)) {
+    Object.keys(scored).forEach(function (name) {
+      if (/dragongod/i.test(compactName(name))) scored[name].score += 40;
+    });
+  }
+
+  const hintTexts = [].concat(signals.footers || [], signals.allText || [], signals.types || []);
+  const hinted = await lookupBySetHint(hintTexts);
+  let setHint = "";
+  hintTexts.forEach(function (t) {
+    parseSetHints((t && t.text) || t || "").forEach(function (h) {
+      if (h.set) setHint = h.set;
+    });
+  });
+  // A clear set + collector number is the strongest signal on a real photo.
+  if (hinted && hinted.name) {
+    hinted.matchScore = 120;
+    return hinted;
+  }
+  const oracleHit = await lookupByOracle(hintTexts);
+
+  let list = Object.keys(scored).map(function (k) { return scored[k]; });
+  list.sort(function (a, b) { return b.score - a.score; });
+  list = list.slice(0, 8);
+
+  // A unique rules-text hit beats a weak/ambiguous last-name guess, but must
+  // not override a clear title/type match (garbled OCR can uniquely hit the wrong card).
+  if (oracleHit && oracleHit.name) {
+    const bestScore = list[0] ? list[0].score : 0;
+    const agrees = scored[oracleHit.name];
+    if (!list.length || bestScore < 70 || agrees) {
+      oracleHit.matchScore = 110;
+      return pickPrinting(oracleHit, cropCanvas, setHint);
+    }
+  }
+
+  // If we got nothing from the catalog, fall back to the old Scryfall fuzzy path.
+  if (!list.length) {
+    const titleTries = (signals.titles || []).filter(function (t) {
+      return t && t.text && compactName(t.text).length >= 6;
+    });
+    for (let i = 0; i < titleTries.length; i++) {
+      const found = await identifyName(titleTries[i].text);
+      if (found.card) return pickPrinting(found.card, cropCanvas, setHint);
+    }
+    return null;
+  }
+
+  // Enrich top names with Scryfall cards, then visually pick if more than one is close.
+  const enriched = [];
+  for (let i = 0; i < list.length; i++) {
+    try {
+      const card = await scryfallGet("/cards/named?exact=" + encodeURIComponent(list[i].name));
+      if (card) {
+        const n = normalizeCard(card);
+        n.matchScore = list[i].score;
+        enriched.push(n);
+      }
+    } catch (err) { /* skip */ }
+  }
+  if (!enriched.length) {
+    if (list[0] && list[0].score >= 70) {
+      return { name: list[0].name, set: "", collectorNumber: "", scryfallId: "", imageUrl: "", imageSmall: "", matchScore: list[0].score };
+    }
+    return null;
+  }
+  if (enriched[0].matchScore < 70) return null;
+  let chosen = enriched[0];
+  if (enriched.length > 1 && cropCanvas && enriched[0].matchScore < (enriched[1].matchScore || 0) + 25) {
+    const picked = await visualPick(cropCanvas, enriched.slice(0, 5));
+    if (picked && picked.visualDist != null) {
+      const dists = enriched.slice(0, 5).map(function (c) { return c.visualDist; })
+        .filter(function (d) { return d != null; })
+        .sort(function (a, b) { return a - b; });
+      const second = dists[1];
+      if (picked.visualDist <= 80 || (second != null && second - picked.visualDist >= 12)) {
+        chosen = picked;
+      }
+    }
+  }
+  return pickPrinting(chosen, cropCanvas, setHint);
+}
+
+async function recognizeSlot(item, options) {
+  options = options || {};
+  const rec = {
+    index: item.index,
+    row: item.row,
+    col: item.col,
+    ocrText: "",
+    typeText: "",
+    name: "",
+    set: "",
+    collectorNumber: "",
+    scryfallId: "",
+    empty: false,
+    ok: false,
+    error: "",
+  };
+  if (item.emptyGuess && options.allowEmpty !== false) {
+    rec.empty = true;
+    return rec;
+  }
+  try {
+    const signals = await readCardSignals(item.cropCanvas);
+    function bestText(list) {
+      if (!list || !list.length) return "";
+      const copy = list.slice().sort(function (a, b) {
+        const al = (a.text || "").length, bl = (b.text || "").length;
+        return (b.confidence || 0) - (a.confidence || 0) || bl - al;
+      });
+      return copy[0].text || "";
+    }
+    rec.ocrText = bestText(signals.titles) || bestText(signals.allText) || "";
+    rec.typeText = bestText(signals.types) || "";
+    rec.footerText = bestText(signals.footers) || "";
+    const card = await identifyFromSignals(signals, item.cropCanvas);
+    if (card) {
+      rec.name = card.name;
+      rec.set = card.set;
+      rec.collectorNumber = card.collectorNumber;
+      rec.scryfallId = card.scryfallId;
+      rec.imageUrl = card.imageUrl;
+      rec.imageSmall = card.imageSmall;
+      rec.ok = true;
+      rec.card = card;
+    }
+  } catch (err) {
+    rec.error = String((err && err.message) || err);
+  }
+  return rec;
+}
+
+
+function insetParts(inset) {
+  if (inset && typeof inset === "object") {
+    const x = inset.x || 0;
+    const y = inset.y || 0;
+    return {
+      l: inset.l != null ? inset.l : x,
+      r: inset.r != null ? inset.r : x,
+      t: inset.t != null ? inset.t : y,
+      b: inset.b != null ? inset.b : y,
+    };
+  }
+  const m = Number(inset) || 0;
+  return { l: m, r: m, t: m, b: m };
+}
+
+function readingInset(inset) {
+  const p = insetParts(inset);
+  // Reach a little into the pocket above so a slightly low grid still
+  // captures the title bar. Side/bottom keep the user's inset.
+  return { l: p.l, r: p.r, t: Math.min(p.t, 0.008) - 0.055, b: Math.min(p.b, 0.02) };
+}
+
 function slotQuad(pageQuad, row, col, rows, cols, inset) {
   const unit = [
     { x: 0, y: 0 },
@@ -331,14 +1525,14 @@ function slotQuad(pageQuad, row, col, rows, cols, inset) {
     { x: 0, y: rows },
   ];
   const h = findHomography(unit, pageQuad);
-  const m = inset || 0;
+  const p = insetParts(inset);
   const pts = [
-    { x: col + m, y: row + m },
-    { x: col + 1 - m, y: row + m },
-    { x: col + 1 - m, y: row + 1 - m },
-    { x: col + m, y: row + 1 - m },
+    { x: col + p.l, y: row + p.t },
+    { x: col + 1 - p.r, y: row + p.t },
+    { x: col + 1 - p.r, y: row + 1 - p.b },
+    { x: col + p.l, y: row + 1 - p.b },
   ];
-  return pts.map(function (p) { return applyH(h, p.x, p.y); });
+  return pts.map(function (pt) { return applyH(h, pt.x, pt.y); });
 }
 
 function warpQuad(srcData, srcW, srcH, quad, outW, outH) {
@@ -423,68 +1617,6 @@ async function loadImageUrl(url) {
   if (!res.ok) throw new Error("Could not load image " + url);
   const blob = await res.blob();
   return loadImageFile(blob);
-}
-
-function titleStripCanvas(cardCanvas) {
-  // Skip the card border and stop before the art. This fixed window
-  // matches common modern and classic frames well enough for v1.
-  const x = Math.round(cardCanvas.width * 0.03);
-  const y = Math.round(cardCanvas.height * 0.02);
-  const sw = Math.round(cardCanvas.width * 0.74);
-  const sh = Math.max(10, Math.round(cardCanvas.height * 0.058));
-  const scale = 5;
-  const pad = 24;
-  const out = document.createElement("canvas");
-  out.width = sw * scale + pad * 2;
-  out.height = sh * scale + pad * 2;
-  const ctx = out.getContext("2d");
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, out.width, out.height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(cardCanvas, x, y, sw, sh, pad, pad, sw * scale, sh * scale);
-  const img = ctx.getImageData(0, 0, out.width, out.height);
-  const d = img.data;
-  let min = 255;
-  let max = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    d[i] = d[i + 1] = d[i + 2] = g;
-    if (g < min) min = g;
-    if (g > max) max = g;
-  }
-  const range = Math.max(1, max - min);
-  for (let i = 0; i < d.length; i += 4) {
-    let v = (d[i] - min) / range;
-    v = Math.pow(Math.max(0, Math.min(1, v)), 0.9) * 255;
-    d[i] = d[i + 1] = d[i + 2] = v;
-    d[i + 3] = 255;
-  }
-  ctx.putImageData(img, 0, 0);
-  return out;
-}
-
-function looksEmpty(cardCanvas) {
-  const ctx = cardCanvas.getContext("2d");
-  const w = cardCanvas.width;
-  const h = cardCanvas.height;
-  const img = ctx.getImageData(0, 0, w, h);
-  let sum = 0;
-  let sum2 = 0;
-  let n = 0;
-  const step = 8;
-  for (let y = 0; y < h; y += step) {
-    for (let x = 0; x < w; x += step) {
-      const i = (y * w + x) * 4;
-      const g = 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
-      sum += g;
-      sum2 += g * g;
-      n++;
-    }
-  }
-  const mean = sum / n;
-  const variance = sum2 / n - mean * mean;
-  return variance < 70 && mean < 50;
 }
 
 function cleanOcr(text) {
@@ -584,16 +1716,21 @@ function extractSlots(photoCanvas, corners, slotsPerPage, inset) {
   const slots = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
-      const quad = slotQuad(corners, r, c, rows, cols, inset);
+      const quad = slotQuad(corners, r, c, rows, cols, readingInset(inset));
       const data = warpQuad(src, photoCanvas.width, photoCanvas.height, quad, outW, outH);
-      const canvas = canvasFromImageData(data);
+      let canvas = canvasFromImageData(data);
+      const emptyGuess = looksEmpty(canvas);
+      if (!emptyGuess) {
+        const inner = innerCardBounds(canvas);
+        if (inner) canvas = cropCanvas(canvas, inner);
+      }
       slots.push({
         index: r * cols + c,
         row: r,
         col: c,
         cropCanvas: canvas,
         titleCanvas: titleStripCanvas(canvas),
-        emptyGuess: looksEmpty(canvas),
+        emptyGuess: emptyGuess,
       });
     }
   }
@@ -1208,7 +2345,7 @@ function renderScan(app) {
       '<div class="scan-align">' +
         "<div>" +
           "<h1>Line up the pockets</h1>" +
-          '<p class="help-box">Drag the gold corners (and the mid-edge dots) so the grid sits on the card pockets. A little inset is fine — it keeps the plastic frame out of the name bar.</p>' +
+          '<p class="help-box">We try to line the grid up with the pockets automatically. Drag the gold corners if a name bar is cut off, so every title sits inside a cell. Hold the camera straight over the page, fill the frame with the binder, and tilt slightly to keep rainbow foil glare off the names.</p>' +
           '<div class="grid-editor" id="grid-editor">' +
             '<canvas id="photo-canvas"></canvas>' +
             '<svg id="grid-svg" xmlns="http://www.w3.org/2000/svg"></svg>' +
@@ -1221,6 +2358,7 @@ function renderScan(app) {
             '<span id="inset-label">' + Math.round(scan.inset * 100) + "%</span>" +
           "</div>" +
           '<div class="row">' +
+            '<button type="button" class="btn" data-action="auto-grid">Auto-align pockets</button>' +
             '<button type="button" class="btn" data-action="reset-grid">Reset grid</button>' +
             '<button type="button" class="btn" data-action="full-grid">Use full photo</button>' +
           "</div>" +
@@ -1381,7 +2519,10 @@ function mountGridEditor() {
   canvas.getContext("2d").drawImage(photo, 0, 0);
   svg.setAttribute("viewBox", "0 0 " + photo.width + " " + photo.height);
   svg.setAttribute("preserveAspectRatio", "none");
-  if (!state.scan.corners) state.scan.corners = defaultCorners(photo.width, photo.height);
+  if (!state.scan.corners) {
+    const binder = binderById(state.scan.binderId);
+    state.scan.corners = detectPageGrid(photo, binder ? binder.slotsPerPage : 9) || defaultCorners(photo.width, photo.height);
+  }
   const inset = $("#inset-range");
   if (inset && !inset._bound) {
     inset._bound = true;
@@ -1580,6 +2721,7 @@ async function beginRead() {
     return;
   }
 
+  try { await getNameCatalog(); } catch (err) { /* catalog is optional, we can still ask Scryfall */ }
   const slots = [];
   for (let i = 0; i < extracted.length; i++) {
     const item = extracted[i];
@@ -1601,24 +2743,28 @@ async function beginRead() {
       prints: null,
       showPrints: false,
     };
-    if (item.emptyGuess) {
-      slot.status = "empty";
-      slots.push(slot);
-      continue;
-    }
     try {
-      const ocr = await ocrTitle(item.titleCanvas);
-      slot.ocrText = ocr.text;
-      slot.confidence = ocr.confidence;
-      slot.query = ocr.text;
-      if (ocr.text.length >= 3) {
-        const found = await identifyName(ocr.text);
-        slot.ocrText = found.ocrText || ocr.text;
-        if (found.card) {
-          slot.card = found.card;
-          slot.status = "ok";
-          slot.query = found.card.name;
-        }
+      const rec = await recognizeSlot(item, { allowEmpty: true });
+      slot.ocrText = rec.ocrText || rec.typeText || "";
+      slot.query = rec.name || slot.ocrText;
+      if (rec.empty) {
+        slot.status = "empty";
+      } else if (rec.ok && rec.card) {
+        slot.card = rec.card;
+        slot.status = "ok";
+        slot.query = rec.card.name;
+      } else if (rec.ok && rec.name) {
+        slot.card = {
+          scryfallId: rec.scryfallId,
+          name: rec.name,
+          set: rec.set,
+          setName: rec.setName || "",
+          collectorNumber: rec.collectorNumber,
+          imageUrl: rec.imageUrl || "",
+          imageSmall: rec.imageSmall || "",
+        };
+        slot.status = "ok";
+        slot.query = rec.name;
       }
     } catch (err) {
       slot.ocrText = "";
@@ -1915,7 +3061,10 @@ async function onPhotoChosen(event) {
     const photo = await loadImageFile(file);
     if (!state.scan) state.scan = newScanState(state.route.binderId, state.route.pageId);
     state.scan.photo = photo;
-    state.scan.corners = defaultCorners(photo.width, photo.height);
+    const binder = binderById(state.scan.binderId);
+    const slotsPerPage = binder ? binder.slotsPerPage : 9;
+    state.scan.corners = detectPageGrid(photo, slotsPerPage) || defaultCorners(photo.width, photo.height);
+    state.scan.gridAuto = true;
     state.scan.step = "align";
     if (state.route.name !== "scan") go("#/scan");
     else render();
@@ -2106,9 +3255,15 @@ async function onAppClick(event) {
     render();
     return;
   }
-  if (action === "reset-grid") {
+  if (action === "auto-grid" || action === "reset-grid") {
     if (state.scan && state.scan.photo) {
-      state.scan.corners = defaultCorners(state.scan.photo.width, state.scan.photo.height);
+      const binder = binderById(state.scan.binderId);
+      const auto = detectPageGrid(state.scan.photo, binder ? binder.slotsPerPage : 9);
+      if (auto) state.scan.corners = auto;
+      else {
+        state.scan.corners = defaultCorners(state.scan.photo.width, state.scan.photo.height);
+        if (action === "auto-grid") toast("Could not find the pockets automatically. Drag the corners by hand.");
+      }
       redrawGrid();
     }
     return;
@@ -2408,12 +3563,22 @@ else init();
 
 // Test helpers used by the automated recognition check. Not needed to use the app.
 window.__mtgBinder = {
-  version: "1.0.0",
+  version: "1.1.0",
   getState: function () { return state; },
   layoutFor: layoutFor,
   findHomography: findHomography,
   applyH: applyH,
   defaultCorners: defaultCorners,
+  detectPageGrid: detectPageGrid,
+  looksEmpty: looksEmpty,
+  innerCardBounds: innerCardBounds,
+  getNameCatalog: getNameCatalog,
+  catalogMatches: catalogMatches,
+  lookupByOracle: lookupByOracle,
+  readCardSignals: readCardSignals,
+  parseTypeLine: parseTypeLine,
+  parseSetHints: parseSetHints,
+  recognizeSlot: recognizeSlot,
   slotQuad: slotQuad,
   extractSlots: extractSlots,
   titleStripCanvas: titleStripCanvas,
@@ -2434,47 +3599,20 @@ window.__mtgBinder = {
     if (typeof imageSource === "string") photo = await loadImageUrl(imageSource);
     else if (imageSource && imageSource.nodeName === "CANVAS") photo = imageSource;
     else photo = await loadImageFile(imageSource);
-    const margin = options.margin == null ? 0 : options.margin;
-    const corners = options.corners || defaultCorners(photo.width, photo.height, margin);
+    const margin = options.margin;
+    let corners = options.corners;
+    if (!corners) {
+      if (options.autoDetect !== false && margin == null) {
+        corners = detectPageGrid(photo, slotsPerPage) || defaultCorners(photo.width, photo.height);
+      } else {
+        corners = defaultCorners(photo.width, photo.height, margin == null ? 0 : margin);
+      }
+    }
     const extracted = extractSlots(photo, corners, slotsPerPage, inset);
     const results = [];
+    try { await getNameCatalog(); } catch (err) {}
     for (let i = 0; i < extracted.length; i++) {
-      const item = extracted[i];
-      const rec = {
-        index: item.index,
-        row: item.row,
-        col: item.col,
-        ocrText: "",
-        name: "",
-        set: "",
-        collectorNumber: "",
-        scryfallId: "",
-        empty: false,
-        ok: false,
-        error: "",
-      };
-      if (item.emptyGuess && options.allowEmpty !== false) {
-        rec.empty = true;
-        results.push(rec);
-        continue;
-      }
-      try {
-        const ocr = await ocrTitle(item.titleCanvas);
-        rec.ocrText = ocr.text;
-        if (ocr.text.length >= 3) {
-          const found = await identifyName(ocr.text);
-          rec.ocrText = found.ocrText || ocr.text;
-          if (found.card) {
-            rec.name = found.card.name;
-            rec.set = found.card.set;
-            rec.collectorNumber = found.card.collectorNumber;
-            rec.scryfallId = found.card.scryfallId;
-            rec.ok = true;
-          }
-        }
-      } catch (err) {
-        rec.error = String((err && err.message) || err);
-      }
+      const rec = await recognizeSlot(extracted[i], options);
       results.push(rec);
     }
     return results;
