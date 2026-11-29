@@ -1,1 +1,22 @@
-# mtg-binder
+# Binder Catalog
+
+A simple web app for cataloguing a Magic: The Gathering collection stored in zip binders (Vault X style). Photograph a binder page, line up the pocket grid, and the app reads each card and remembers exactly which binder, page, and slot it sits in.
+
+Works on phones and computers. Everything is saved in this browser (IndexedDB). Use Backup to export a JSON or CSV copy.
+
+## How to use
+
+1. Open `index.html` through a web host (GitHub Pages is perfect) or a local web server. Opening the file directly can block parts of the app.
+2. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 rows × 3 columns).
+3. Open the binder and tap **Scan a page**. You can number the page and optionally name it, for example “Secret Lair: Goblinstorm” or “Rebecca Guay art”.
+4. Take a photo of the page (phone) or upload one (computer). Drag the gold corners so the grid matches the pockets, then continue.
+5. Check each card the app found. Confirm it, pick a different printing, type a correction, or mark the pocket empty. Save when you are happy.
+6. Browse binders and pages, or use Search to ask “where is my Sol Ring?”
+
+## Publishing on GitHub Pages
+
+This is a static site: no build step. Push the files in this folder to a GitHub repository, then in the repo’s Settings → Pages, set the source to the branch that holds these files (usually `main`, folder `/`). The site will be at `https://YOUR_USER.github.io/REPO_NAME/`.
+
+## Privacy
+
+Card photos are processed in your browser. Lookups go to the free [Scryfall](https://scryfall.com) card database. Your collection never leaves this device unless you export a backup.

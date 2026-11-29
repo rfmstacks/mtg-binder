@@ -1,0 +1,16 @@
+{
+  "name": "Binder Catalog",
+  "short_name": "Binders",
+  "description": "Catalogue Magic: The Gathering cards stored in zip binders.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#101218",
+  "theme_color": "#101218",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
