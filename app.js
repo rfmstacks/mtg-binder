@@ -15,7 +15,7 @@ const SCRYFALL_GAP_MS = 120;
 const SCRYFALL_COLLECTION_GAP_MS = 550; // collection endpoint is limited to 2/second
 const COLLECTION_BATCH = 75;
 const CARD_ASPECT = 63 / 88;
-const APP_VERSION = "2.1.0";
+const APP_VERSION = "2.2.0";
 const THEME_KEY = "mtg-binder-theme";
 const LONG_PRESS_MS = 380;
 const EDGE_FLIP_MS = 600;
@@ -61,6 +61,111 @@ function layoutFor(slotsPerPage) {
 
 function expectedPages(binder) {
   return Math.max(1, Math.ceil((binder.capacity || 360) / (binder.slotsPerPage || 9)));
+}
+
+// ---------- Binder look (cover color, finish, page style) ----------
+
+const COVER_PRESETS = [
+  { id: "leather", name: "Vault X brown", hex: "#4A241C" },
+  { id: "black", name: "Black", hex: "#141416" },
+  { id: "charcoal", name: "Charcoal", hex: "#2A2D32" },
+  { id: "navy", name: "Navy", hex: "#1A2744" },
+  { id: "royal", name: "Royal blue", hex: "#1E3A8A" },
+  { id: "forest", name: "Forest green", hex: "#1A3A28" },
+  { id: "olive", name: "Olive", hex: "#3F4A28" },
+  { id: "burgundy", name: "Burgundy", hex: "#5C1520" },
+  { id: "red", name: "Red", hex: "#8B1A1A" },
+  { id: "purple", name: "Purple", hex: "#3B1D4E" },
+  { id: "teal", name: "Teal", hex: "#0F4C4C" },
+  { id: "orange", name: "Orange", hex: "#9A3B12" },
+  { id: "sand", name: "Sand", hex: "#C4A882" },
+  { id: "white", name: "White", hex: "#E8E4DC" },
+];
+const COVER_FINISHES = [
+  { id: "leather", name: "Leather" },
+  { id: "matte", name: "Matte" },
+  { id: "carbon", name: "Carbon" },
+];
+const PAGE_STYLES = [
+  { id: "light", name: "Light", hint: "Cream paper, like the real pages" },
+  { id: "dark-gray", name: "Dark gray", hint: "A very dark gray sleeve" },
+  { id: "black", name: "Black", hint: "Near-black pages" },
+];
+const DEFAULT_COVER = "#4A241C";
+
+function sanitizeHex(v) {
+  const m = String(v || "").trim().match(/^#?([0-9a-fA-F]{6})$/);
+  return m ? ("#" + m[1].toUpperCase()) : "";
+}
+
+function hexToRgb(hex) {
+  const h = sanitizeHex(hex).slice(1);
+  if (!h) return { r: 74, g: 36, b: 28 };
+  return { r: parseInt(h.slice(0, 2), 16), g: parseInt(h.slice(2, 4), 16), b: parseInt(h.slice(4, 6), 16) };
+}
+
+function rgbToHex(r, g, b) {
+  const c = function (n) { return ("0" + clamp(Math.round(n), 0, 255).toString(16)).slice(-2); };
+  return ("#" + c(r) + c(g) + c(b)).toUpperCase();
+}
+
+function mixHex(hex, other, t) {
+  const a = hexToRgb(hex), b = hexToRgb(other);
+  return rgbToHex(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t);
+}
+
+function relativeLuma(hex) {
+  const c = hexToRgb(hex);
+  const lin = function (v) {
+    v = v / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+}
+
+function defaultBinderStyle() {
+  return { coverPreset: "leather", coverColor: DEFAULT_COVER, coverFinish: "leather", pageStyle: "light" };
+}
+
+function normalizeBinderRecord(b) {
+  const rec = Object.assign({}, b);
+  const d = defaultBinderStyle();
+  const preset = COVER_PRESETS.find(function (p) { return p.id === rec.coverPreset; });
+  rec.coverPreset = preset ? preset.id : (sanitizeHex(rec.coverColor) ? "custom" : d.coverPreset);
+  rec.coverColor = sanitizeHex(rec.coverColor) || (preset ? preset.hex : d.coverColor);
+  rec.coverFinish = (rec.coverFinish === "matte" || rec.coverFinish === "carbon") ? rec.coverFinish : "leather";
+  rec.pageStyle = (rec.pageStyle === "dark-gray" || rec.pageStyle === "black") ? rec.pageStyle : "light";
+  if (rec.tag == null) rec.tag = rec.tag || "";
+  return rec;
+}
+
+function binderLook(binder) {
+  const rec = normalizeBinderRecord(binder || {});
+  const color = rec.coverColor;
+  const light = relativeLuma(color) > 0.4;
+  return {
+    preset: rec.coverPreset,
+    color: color,
+    finish: rec.coverFinish,
+    pageStyle: rec.pageStyle,
+    dark: mixHex(color, "#000000", 0.32),
+    light: mixHex(color, "#FFFFFF", 0.18),
+    ink: light ? "#2A241C" : "#F0D78C",
+    muted: light ? "rgba(42, 36, 28, 0.72)" : "rgba(240, 215, 140, 0.78)",
+    edge: light ? "rgba(42, 36, 28, 0.28)" : "rgba(212, 180, 90, 0.34)",
+    lightCover: light,
+  };
+}
+
+function binderLookStyle(binder) {
+  const l = binderLook(binder);
+  return "--cover:" + l.color + ";--cover-2:" + l.dark + ";--cover-3:" + l.light +
+    ";--cover-ink:" + l.ink + ";--cover-muted:" + l.muted + ";--cover-edge:" + l.edge;
+}
+
+function binderLookAttrs(binder) {
+  const l = binderLook(binder);
+  return 'data-cover-finish="' + l.finish + '" data-page-style="' + l.pageStyle + '" data-cover-light="' + (l.lightCover ? "1" : "0") + '" style="' + binderLookStyle(binder) + '"';
 }
 
 function csvCell(value) {
@@ -244,18 +349,32 @@ async function reloadCollection() {
     if (a.binderId !== b.binderId) return String(a.binderId || "").localeCompare(String(b.binderId || ""));
     return a.pageNumber - b.pageNumber;
   });
-  state.binders = binders;
+  state.binders = binders.map(normalizeBinderRecord);
   state.pages = pages;
   state.cards = cards.map(normalizeCardRecord);
 }
 
 async function migrateRecords() {
   let changed = 0;
+  // Read raw IDB records. reloadCollection already normalizes in memory, which
+  // would hide missing fields and skip the write-back.
+  const rawBinders = await storeGetAll("binders");
+  const bindersNext = [];
+  for (const b of rawBinders) {
+    const n = normalizeBinderRecord(b);
+    if (JSON.stringify(b) !== JSON.stringify(n)) {
+      await storePut("binders", n);
+      changed++;
+    }
+    bindersNext.push(n);
+  }
+  bindersNext.sort(function (a, b) { return a.name.localeCompare(b.name); });
+  state.binders = bindersNext;
+  const rawCards = await storeGetAll("cards");
   const next = [];
-  for (const c of state.cards) {
+  for (const c of rawCards) {
     const n = normalizeCardRecord(c);
-    const dirty = JSON.stringify(c) !== JSON.stringify(n);
-    if (dirty) {
+    if (JSON.stringify(c) !== JSON.stringify(n)) {
       await storePut("cards", n);
       changed++;
     }
@@ -839,7 +958,7 @@ function renderBinders(app) {
     const pct = Math.min(100, Math.round((count / cap) * 100));
     return (
       '<a class="binder-card" href="#/binder/' + binder.id + '">' +
-        '<div class="binder-mini" aria-hidden="true"><span>' + escapeHtml(binder.name) + "</span></div>" +
+        '<div class="binder-mini" aria-hidden="true" ' + binderLookAttrs(binder) + '><span>' + escapeHtml(binder.name) + "</span></div>" +
         "<div>" +
           '<div class="card-menu">' +
             '<button type="button" class="icon-btn" data-action="binder-menu" data-id="' + binder.id + '" aria-label="Binder options">⋯</button>' +
@@ -876,6 +995,7 @@ function binderMenu(binder) {
   return (
     '<div class="menu-pop" role="menu">' +
       '<button type="button" class="menu-item" data-action="rename-binder" data-id="' + binder.id + '">Rename</button>' +
+      '<button type="button" class="menu-item" data-action="customize-binder" data-id="' + binder.id + '">Customize binder</button>' +
       '<button type="button" class="menu-item" data-action="import-open" data-binder="' + binder.id + '">Import into this binder</button>' +
       '<button type="button" class="menu-item danger" data-action="delete-binder" data-id="' + binder.id + '">Delete</button>' +
     "</div>"
@@ -1122,6 +1242,7 @@ function readerMenu(binder) {
   return (
     '<div class="menu-pop" role="menu" style="position:absolute;right:12px;top:52px">' +
       '<button type="button" class="menu-item" data-action="rename-binder" data-id="' + binder.id + '">Rename binder</button>' +
+      '<button type="button" class="menu-item" data-action="customize-binder" data-id="' + binder.id + '">Customize binder</button>' +
       '<button type="button" class="menu-item" data-action="add-page" data-binder="' + binder.id + '">Add a named page</button>' +
       '<button type="button" class="menu-item" data-action="import-open" data-binder="' + binder.id + '">Import into this binder</button>' +
       '<button type="button" class="menu-item" data-action="rename-page-here">Rename this page</button>' +
@@ -1136,7 +1257,7 @@ function bookHtml(binder, spread, mode) {
   const underRightN = nextRightPage(binder, spread, mode);
   const underLeftN = prevLeftPage(binder, spread, mode);
   return (
-    '<div class="book' + (isSpread ? " is-spread" : "") + '" id="book" data-mode="' + mode + '">' +
+    '<div class="book' + (isSpread ? " is-spread" : "") + '" id="book" data-mode="' + mode + '" ' + binderLookAttrs(binder) + '>' +
       '<div class="book-shadow"></div>' +
       (isSpread
         ? (state.flip.active && state.flip.direction === -1 ? pagePaneHtml(binder, underLeftN, "page-left is-under", true) : "") +
@@ -1343,7 +1464,7 @@ function flipLeafHtml(binder, spread, mode) {
 }
 
 function paperBack() {
-  return '<div class="page-face" style="background:linear-gradient(180deg,#e6d9c0,#d9c9aa)"></div>';
+  return '<div class="page-face page-endpaper"></div>';
 }
 
 function pageInner(binder, which) {
@@ -1367,11 +1488,12 @@ function applyFlipTransform() {
   const shade = leaf.querySelector(".flip-shade");
   if (shade) {
     const intensity = Math.sin(p * Math.PI);
-    if (dir === 1) {
-      shade.style.background = "linear-gradient(to left, rgba(0,0,0," + (0.5 * intensity) + "), rgba(0,0,0," + (0.12 * intensity) + ") 55%, transparent 80%)";
-    } else {
-      shade.style.background = "linear-gradient(to right, rgba(0,0,0," + (0.5 * intensity) + "), rgba(0,0,0," + (0.12 * intensity) + ") 55%, transparent 80%)";
-    }
+    const darkPage = (leaf.closest("[data-page-style]") || leaf).getAttribute("data-page-style");
+    const isDark = darkPage === "dark-gray" || darkPage === "black";
+    const a = isDark ? ("rgba(255,255,255," + (0.22 * intensity) + ")") : ("rgba(0,0,0," + (0.5 * intensity) + ")");
+    const b = isDark ? ("rgba(0,0,0," + (0.55 * intensity) + ")") : ("rgba(0,0,0," + (0.12 * intensity) + ")");
+    shade.style.mixBlendMode = isDark ? "soft-light" : "multiply";
+    shade.style.background = "linear-gradient(to " + (dir === 1 ? "left" : "right") + ", " + a + ", " + b + " 55%, transparent 80%)";
   }
 }
 
@@ -2489,6 +2611,7 @@ async function placeByManaBoxNames(records) {
         manaBoxType: g.type,
         createdAt: new Date().toISOString(),
       };
+      binder = normalizeBinderRecord(binder);
       await storePut("binders", binder);
       state.binders.push(binder);
     } else if (g.type === "deck" && binder.tag !== "deck") {
@@ -2648,7 +2771,7 @@ async function restoreBackup(data, mode) {
     });
     if (!ok) return;
     await clearAllData(true);
-    await storePutMany("binders", data.binders);
+    await storePutMany("binders", data.binders.map(normalizeBinderRecord));
     await storePutMany("pages", data.pages);
     await storePutMany("cards", data.cards.map(normalizeCardRecord));
   } else {
@@ -2671,7 +2794,7 @@ async function restoreBackup(data, mode) {
         pageId: c.pageId ? (idMapPages[c.pageId] || c.pageId) : null,
       }));
     });
-    await storePutMany("binders", binders);
+    await storePutMany("binders", binders.map(normalizeBinderRecord));
     await storePutMany("pages", pages);
     await storePutMany("cards", cards);
   }
@@ -2691,6 +2814,80 @@ async function clearAllData(silent) {
   }
 }
 
+function readBinderStyleFromForm() {
+  const presetEl = document.querySelector('input[name="coverPreset"]:checked');
+  const finishEl = document.querySelector('input[name="coverFinish"]:checked');
+  const pageEl = document.querySelector('input[name="pageStyle"]:checked');
+  const custom = sanitizeHex($("#bf-cover-custom") && $("#bf-cover-custom").value);
+  let preset = (presetEl && presetEl.value) || "leather";
+  let color = custom;
+  if (preset !== "custom") {
+    const p = COVER_PRESETS.find(function (x) { return x.id === preset; });
+    if (p) color = p.hex;
+    else preset = "custom";
+  }
+  return normalizeBinderRecord({
+    coverPreset: preset,
+    coverColor: color || DEFAULT_COVER,
+    coverFinish: (finishEl && finishEl.value) || "leather",
+    pageStyle: (pageEl && pageEl.value) || "light",
+  });
+}
+
+function stylePreviewHtml(style, name) {
+  const look = Object.assign({ name: name || "Binder" }, style);
+  return (
+    '<div class="style-preview" id="style-preview" aria-hidden="true">' +
+      '<div class="sp-book" ' + binderLookAttrs(look) + '>' +
+        '<div class="sp-cover"><div class="cover"><p>Zip binder</p><h2>' + escapeHtml(name || "Binder") + '</h2><div class="cover-rule"></div><p>Preview</p></div></div>' +
+        '<div class="sp-page"><div class="page-face">' +
+          '<div class="sp-header">Page 1 · add a name</div>' +
+          '<div class="sp-pockets">' + [0,1,2,3,4,5].map(function () { return '<span class="pocket"></span>'; }).join("") + "</div>" +
+        "</div></div>" +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function updateStylePreview() {
+  const el = $("#style-preview");
+  if (!el) return;
+  const name = ($("#bf-name") && $("#bf-name").value.trim()) || ($("#bf-preview-name") && $("#bf-preview-name").value) || "Binder";
+  const wrap = el.parentNode;
+  const html = stylePreviewHtml(readBinderStyleFromForm(), name);
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  wrap.replaceChild(tmp.firstChild, el);
+}
+
+function binderStyleFieldsHtml(style) {
+  const st = normalizeBinderRecord(style || defaultBinderStyle());
+  const swatches = COVER_PRESETS.map(function (p) {
+    const on = st.coverPreset === p.id;
+    return '<label class="swatch" title="' + escapeHtml(p.name) + '">' +
+      '<input type="radio" name="coverPreset" value="' + p.id + '"' + (on ? " checked" : "") + '>' +
+      '<span class="swatch-face" style="background:' + p.hex + '"></span>' +
+      '<span class="swatch-name">' + escapeHtml(p.name) + "</span></label>";
+  }).join("") +
+    '<label class="swatch swatch-custom" title="Custom color">' +
+      '<input type="radio" name="coverPreset" value="custom"' + (st.coverPreset === "custom" ? " checked" : "") + ">" +
+      '<span class="swatch-face is-custom"><input id="bf-cover-custom" type="color" value="' + escapeHtml(st.coverColor) + '" aria-label="Custom cover color"></span>' +
+      '<span class="swatch-name">Custom</span></label>';
+  const finishes = COVER_FINISHES.map(function (f) {
+    return '<label class="choice"><input type="radio" name="coverFinish" value="' + f.id + '"' + (st.coverFinish === f.id ? " checked" : "") + "><span>" + escapeHtml(f.name) + "</span></label>";
+  }).join("");
+  const pages = PAGE_STYLES.map(function (p) {
+    return '<label class="choice"><input type="radio" name="pageStyle" value="' + p.id + '"' + (st.pageStyle === p.id ? " checked" : "") + "><span>" + escapeHtml(p.name) + "<small>" + escapeHtml(p.hint) + "</small></span></label>";
+  }).join("");
+  return (
+    stylePreviewHtml(st, (style && style.name) || "Binder") +
+    '<div class="field"><span class="label">Cover color</span><div class="swatch-grid">' + swatches + "</div></div>" +
+    '<div class="field"><span class="label">Cover finish</span><div class="choice-row">' + finishes + "</div></div>" +
+    '<div class="field"><span class="label">Page style</span><div class="choice-row">' + pages + "</div>" +
+      '<p class="hint">Page color is just for this binder. It does not follow the app theme.</p></div>'
+  );
+}
+
 function openNewBinder(editBinder) {
   const b = editBinder || null;
   openModal(
@@ -2707,11 +2904,28 @@ function openNewBinder(editBinder) {
         '<div class="field"><span class="label">Pockets per page</span><div class="choice-row">' +
           '<label class="choice"><input type="radio" name="slots" value="9" checked><span>9 pockets<small>3 × 3</small></span></label>' +
           '<label class="choice"><input type="radio" name="slots" value="12"><span>12 pockets<small>4 rows × 3 columns</small></span></label>' +
-        "</div></div>"
+        "</div></div>" +
+        binderStyleFieldsHtml({ name: "Vault X 360" })
       ) +
       '<div class="dialog-actions">' +
         '<button type="button" class="btn" data-action="modal-cancel">Cancel</button>' +
         '<button type="submit" class="btn btn-primary">' + (b ? "Save name" : "Create binder") + "</button>" +
+      "</div></form>"
+  );
+}
+
+function openCustomizeBinder(binder) {
+  if (!binder) return;
+  const st = normalizeBinderRecord(binder);
+  openModal(
+    "<h2>Customize binder</h2>" +
+    '<form id="customize-form" data-id="' + binder.id + '">' +
+      '<p class="muted" style="margin-top:0">' + escapeHtml(binder.name) + "</p>" +
+      '<input type="hidden" id="bf-preview-name" value="' + escapeHtml(binder.name) + '">' +
+      binderStyleFieldsHtml(st) +
+      '<div class="dialog-actions">' +
+        '<button type="button" class="btn" data-action="modal-cancel">Cancel</button>' +
+        '<button type="submit" class="btn btn-primary">Save look</button>' +
       "</div></form>"
   );
 }
@@ -2964,6 +3178,10 @@ async function onAppClick(event) {
   }
 
   const actionEl = event.target.closest("[data-action]");
+  if (actionEl && actionEl.closest("a") && actionEl.closest("a") !== actionEl) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
   if (!actionEl && maybeClickFlip(event)) return;
   if (!actionEl) {
     if (state.openMenu && !event.target.closest(".card-menu") && !event.target.closest(".menu-pop")) {
@@ -2981,6 +3199,11 @@ async function onAppClick(event) {
   if (action === "confirm-no") return finishConfirm(false);
   if (action === "close-panel") return closePanel();
   if (action === "new-binder") return openNewBinder();
+  if (action === "customize-binder") {
+    state.openMenu = null;
+    render();
+    return openCustomizeBinder(binderById(id) || binderById(state.route.id));
+  }
   if (action === "toggle-theme") return toggleTheme();
   if (action === "import-open") {
     state.importPreview = null;
@@ -3164,13 +3387,17 @@ async function onAppSubmit(event) {
     if (mode === "custom") capacity = Number($("#bf-custom").value);
     if (!capacity || capacity < 1) return toast("Enter a capacity of at least 1 card.");
     const slots = Number((form.querySelector('input[name="slots"]:checked') || {}).value || 9);
-    const binder = {
+    const binder = normalizeBinderRecord({
       id: uid(),
       name: name,
       capacity: capacity,
       slotsPerPage: slots === 12 ? 12 : 9,
       createdAt: new Date().toISOString(),
-    };
+      coverPreset: readBinderStyleFromForm().coverPreset,
+      coverColor: readBinderStyleFromForm().coverColor,
+      coverFinish: readBinderStyleFromForm().coverFinish,
+      pageStyle: readBinderStyleFromForm().pageStyle,
+    });
     await storePut("binders", binder);
     await reloadCollection();
     closeModal();
@@ -3206,10 +3433,38 @@ async function onAppSubmit(event) {
     render();
     return;
   }
+  if (form.id === "customize-form") {
+    event.preventDefault();
+    const b = binderById(form.getAttribute("data-id"));
+    if (!b) return;
+    const look = readBinderStyleFromForm();
+    b.coverPreset = look.coverPreset;
+    b.coverColor = look.coverColor;
+    b.coverFinish = look.coverFinish;
+    b.pageStyle = look.pageStyle;
+    await storePut("binders", b);
+    await reloadCollection();
+    closeModal();
+    render();
+    toast("Binder look saved.");
+    return;
+  }
 }
 
 function onAppChange(event) {
   const el = event.target;
+  if (el.name === "coverPreset" || el.name === "coverFinish" || el.name === "pageStyle") {
+    if (el.name === "coverPreset" && el.value !== "custom") {
+      const p = COVER_PRESETS.find(function (x) { return x.id === el.value; });
+      if (p && $("#bf-cover-custom")) $("#bf-cover-custom").value = p.hex;
+    }
+    updateStylePreview();
+  }
+  if (el.id === "bf-cover-custom") {
+    const custom = document.querySelector('input[name="coverPreset"][value="custom"]');
+    if (custom) custom.checked = true;
+    updateStylePreview();
+  }
   if (el.name === "capacityMode") {
     const custom = $("#bf-custom");
     if (custom) custom.style.display = el.value === "custom" ? "block" : "none";
@@ -3241,6 +3496,7 @@ function onAppInput(event) {
   const el = event.target;
   const role = el.getAttribute("data-role");
   if (role === "edit-name") typeInCardEdit(el.value);
+  if (el.id === "bf-name" || el.id === "bf-cover-custom") updateStylePreview();
   if (role === "page-name" && state.pageEdit) state.pageEdit.value = el.value;
   if (state.panel && role === "edit-price") state.panel.purchasePrice = el.value;
   if (state.panel && role === "edit-currency") state.panel.purchaseCurrency = el.value;
@@ -3499,6 +3755,11 @@ window.__mtgBinder = {
   restoreBackup: restoreBackup,
   startPageEdit: startPageEdit,
   pageTitle: pageTitle,
+  normalizeBinderRecord: normalizeBinderRecord,
+  binderLook: binderLook,
+  COVER_PRESETS: COVER_PRESETS,
+  openCustomizeBinder: openCustomizeBinder,
+  openNewBinder: openNewBinder,
   importFromText: async function (text, filename, dest) {
     const parsed = detectAndParse(text, filename || "");
     if (parsed.kind === "backup") {

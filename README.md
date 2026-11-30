@@ -8,7 +8,7 @@ This is a static site: no build step. Open `index.html` through a web host (GitH
 
 ## How to use
 
-1. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 rows × 3 columns).
+1. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 rows × 3 columns). You can also pick a cover color, a finish (leather, matte, or carbon), and a page style (Light, Dark gray, or Black). A live preview shows the look before you create it.
 2. Import your collection from ManaBox (CSV or text), or paste a list. You can drop cards into a binder (pages fill in order) or into the Inbox, then drag them into pockets.
 3. Open the binder. On a phone you see one page at a time. On a wider screen, or a tablet on its side, you see a two-page spread. Every page of the binder is there, including empty ones (a 360-card binder with 9 pockets has 40 pages). Flip with the large arrows on either side, by clicking the right page (forward) or the left page (back), by dragging a page corner, by swiping, or with the keyboard arrows. On the cover, clicking the leather also opens the book.
 4. Long-press a card on a phone (or drag it on a computer) to move it. Drop it on a pocket to move or swap. Drag to the edge of the page to turn while you hold the card. There is also a Tap mode: tap a card, then tap a pocket. Undo is on the toolbar (and Ctrl+Z / ⌘Z).
@@ -44,6 +44,16 @@ ManaBox can also export a deck or list as text (the same style as Magic Arena). 
 ## Look and feel
 
 The theme is dark by default. Use the ◐ button in the header to switch to a light theme. Animations stay on transform and opacity so page turns can stay smooth. If your device asks for less motion, page turns are instant and the foil sheen is still.
+
+## Customize a binder (v2.2)
+
+Each binder can have its own cover and page look, independent of the app theme.
+
+- Open the binder's **⋯** menu and choose **Customize binder**, or set the look when you create a binder. A live preview updates as you change options.
+- **Cover color:** a palette of presets (Vault X brown, black, charcoal, navy, royal blue, forest green, olive, burgundy, red, purple, teal, orange, sand, and white) plus a custom color picker. The color is used on the cover, the spine/edges, and the binder-list thumbnail. Text automatically switches between gold and dark ink so it stays readable on a light cover.
+- **Cover finish:** leather texture, matte, or a carbon-fiber look.
+- **Page style:** Light (the current cream paper), Dark gray (a very dark gray), or Black. Pocket sleeves, headers, page numbers, empty-pocket outlines, shadows, and the page-flip animation (both faces and the curl shading) follow this style. Changing the app's light/dark theme does not change the pages.
+- The look is saved in this browser (IndexedDB) and included in a JSON backup. Older binders and older backups get the default look (Vault X brown leather, light pages).
 
 ## Backup
 
