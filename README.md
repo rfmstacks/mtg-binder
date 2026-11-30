@@ -8,7 +8,7 @@ This is a static site: no build step. Open `index.html` through a web host (GitH
 
 ## How to use
 
-1. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 rows × 3 columns). You can also pick a cover color, a finish (leather, matte, or carbon), and a page style (Light, Dark gray, or Black). A live preview shows the look before you create it.
+1. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 columns × 3 rows, like a Vault X 480 — wider pages). You can also pick a cover color, a finish (leather, matte, or carbon), and a page style (Light, Dark gray, or Black). A live preview shows the look before you create it.
 2. Import your collection from ManaBox (CSV or text), or paste a list. You can drop cards into a binder (pages fill in order) or into the Inbox, then drag them into pockets.
 3. Open the binder. On a phone you see one page at a time. On a wider screen, or a tablet on its side, you see a two-page spread. Every page of the binder is there, including empty ones (a 360-card binder with 9 pockets has 40 pages). Flip with the large arrows on either side, by clicking the right page (forward) or the left page (back), by dragging a page corner, by swiping, or with the keyboard arrows. On the cover, clicking the leather also opens the book.
 4. Long-press a card on a phone (or drag it on a computer) to move it. Drop it on a pocket to move or swap. Drag to the edge of the page to turn while you hold the card. There is also a Tap mode: tap a card, then tap a pocket. Undo is on the toolbar (and Ctrl+Z / ⌘Z).
@@ -70,6 +70,10 @@ Push the files in this folder to a GitHub repository, then in the repo’s Setti
 ## Privacy
 
 Card photos (if you use the experimental scanner) are processed in your browser. Lookups go to the free [Scryfall](https://scryfall.com) card database. Your collection never leaves this device unless you export a backup.
+
+## 12-pocket binders (v2.2.1)
+
+A 12-pocket page is **4 columns × 3 rows** (left to right, top to bottom), like a real Vault X 480. The page is wider than a 9-pocket page so the four cards across stay readable, including on a phone (the page fits the screen width). 9-pocket binders stay 3×3. Cards already in a 12-pocket binder keep the same pocket numbers.
 
 ## Naming pages (v2.1)
 

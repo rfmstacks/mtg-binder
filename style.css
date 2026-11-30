@@ -318,7 +318,7 @@ a:hover { color: var(--gold-2); }
 
 .binder-card {
   display: grid;
-  grid-template-columns: 86px 1fr;
+  grid-template-columns: auto 1fr;
   gap: 14px;
   padding: 14px;
   border-radius: var(--radius);
@@ -360,6 +360,12 @@ a:hover { color: var(--gold-2); }
   font-size: 0.72rem;
   text-align: center;
   line-height: 1.15;
+}
+
+.binder-mini[data-slots="12"] {
+  width: 104px;
+  height: 96px;
+  border-radius: 4px 9px 9px 4px;
 }
 
 .binder-card h2 { margin: 0 0 4px; font-size: 1.25rem; }
@@ -489,6 +495,16 @@ a:hover { color: var(--gold-2); }
 .book.is-spread {
   width: min(calc(100% - 8px), 1080px, calc((100dvh - var(--bar-h) - var(--tab-h) - 120px) * 1.42));
   aspect-ratio: 1.42 / 1;
+}
+
+/* Vault X 480: 4 columns × 3 rows, wider / landscape-ish pages. */
+.book[data-slots="12"] {
+  width: min(calc(100% - 4px), 560px, calc((100dvh - var(--bar-h) - var(--tab-h) - 130px) * 0.96));
+  aspect-ratio: 0.96 / 1;
+}
+.book.is-spread[data-slots="12"] {
+  width: min(calc(100% - 8px), 1320px, calc((100dvh - var(--bar-h) - var(--tab-h) - 120px) * 1.92));
+  aspect-ratio: 1.92 / 1;
 }
 
 .book-shadow {
@@ -652,6 +668,11 @@ a:hover { color: var(--gold-2); }
   padding: 1.5% 7% 6%;
   height: calc(100% - 28px);
   align-content: center;
+}
+.book[data-slots="12"] .pocket-grid {
+  grid-template-columns: repeat(4, 1fr);
+  gap: 2.8%;
+  padding: 1.2% 4% 4.5%;
 }
 
 .pocket {
@@ -1439,6 +1460,14 @@ a:hover { color: var(--gold-2); }
   gap: 6px;
   padding: 4px 10px 10px;
   height: calc(100% - 22px);
+}
+.sp-book[data-slots="12"] {
+  max-width: 320px;
+}
+.sp-book[data-slots="12"] .sp-pockets {
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 4px 6px 8px;
 }
 .sp-pockets .pocket { max-height: none; height: auto; }
 

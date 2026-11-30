@@ -15,7 +15,7 @@ const SCRYFALL_GAP_MS = 120;
 const SCRYFALL_COLLECTION_GAP_MS = 550; // collection endpoint is limited to 2/second
 const COLLECTION_BATCH = 75;
 const CARD_ASPECT = 63 / 88;
-const APP_VERSION = "2.2.0";
+const APP_VERSION = "2.2.1";
 const THEME_KEY = "mtg-binder-theme";
 const LONG_PRESS_MS = 380;
 const EDGE_FLIP_MS = 600;
@@ -55,8 +55,21 @@ function prefersReducedMotion() {
 }
 
 function layoutFor(slotsPerPage) {
-  if (Number(slotsPerPage) === 12) return { rows: 4, cols: 3 };
+  if (Number(slotsPerPage) === 12) return { rows: 3, cols: 4 };
   return { rows: 3, cols: 3 };
+}
+
+function slotCoords(slotIndex, slotsPerPage) {
+  const layout = layoutFor(slotsPerPage);
+  const i = Number(slotIndex);
+  return {
+    slotRow: Math.floor(i / layout.cols) + 1,
+    slotCol: (i % layout.cols) + 1,
+  };
+}
+
+function binderSlots(binder) {
+  return Number(binder && binder.slotsPerPage) === 12 ? 12 : 9;
 }
 
 function expectedPages(binder) {
@@ -165,7 +178,7 @@ function binderLookStyle(binder) {
 
 function binderLookAttrs(binder) {
   const l = binderLook(binder);
-  return 'data-cover-finish="' + l.finish + '" data-page-style="' + l.pageStyle + '" data-cover-light="' + (l.lightCover ? "1" : "0") + '" style="' + binderLookStyle(binder) + '"';
+  return 'data-slots="' + binderSlots(binder) + '" data-cover-finish="' + l.finish + '" data-page-style="' + l.pageStyle + '" data-cover-light="' + (l.lightCover ? "1" : "0") + '" style="' + binderLookStyle(binder) + '"';
 }
 
 function csvCell(value) {
@@ -200,9 +213,9 @@ function parseFoilValue(v) {
 
 function slotLabel(card, binder) {
   if (card.slotIndex == null) return "Inbox";
-  const layout = layoutFor(binder ? binder.slotsPerPage : 9);
-  const row = card.slotRow || Math.floor(card.slotIndex / layout.cols) + 1;
-  const col = card.slotCol || (card.slotIndex % layout.cols) + 1;
+  const c = slotCoords(card.slotIndex, binder ? binder.slotsPerPage : 9);
+  const row = c.slotRow;
+  const col = c.slotCol;
   return "Pocket " + (card.slotIndex + 1) + " (row " + row + ", column " + col + ")";
 }
 
@@ -351,7 +364,23 @@ async function reloadCollection() {
   });
   state.binders = binders.map(normalizeBinderRecord);
   state.pages = pages;
-  state.cards = cards.map(normalizeCardRecord);
+  const binderMap = {};
+  state.binders.forEach(function (b) { binderMap[b.id] = b; });
+  const nextCards = [];
+  for (const c of cards) {
+    const n = normalizeCardRecord(syncCardSlotCoords(c, binderMap));
+    if (JSON.stringify(c) !== JSON.stringify(n)) await storePut("cards", n);
+    nextCards.push(n);
+  }
+  state.cards = nextCards;
+}
+
+function syncCardSlotCoords(card, binderMap) {
+  if (card.slotIndex == null || card.slotIndex === "") return card;
+  const b = binderMap && card.binderId ? binderMap[card.binderId] : null;
+  const c = slotCoords(card.slotIndex, binderSlots(b));
+  if (card.slotRow === c.slotRow && card.slotCol === c.slotCol) return card;
+  return Object.assign({}, card, c);
 }
 
 async function migrateRecords() {
@@ -371,9 +400,11 @@ async function migrateRecords() {
   bindersNext.sort(function (a, b) { return a.name.localeCompare(b.name); });
   state.binders = bindersNext;
   const rawCards = await storeGetAll("cards");
+  const binderMap = {};
+  state.binders.forEach(function (b) { binderMap[b.id] = b; });
   const next = [];
   for (const c of rawCards) {
-    const n = normalizeCardRecord(c);
+    const n = normalizeCardRecord(syncCardSlotCoords(c, binderMap));
     if (JSON.stringify(c) !== JSON.stringify(n)) {
       await storePut("cards", n);
       changed++;
@@ -1318,7 +1349,7 @@ function pagePaneHtml(binder, which, extraClass, isSpread) {
     '<div class="page ' + extraClass + '" data-side="' + side + '" data-page-number="' + n + '">' +
       '<div class="page-face">' +
         pageHeaderHtml(binder, page, n, extraClass.indexOf("under") === -1) +
-        '<div class="pocket-grid" style="grid-template-rows:repeat(' + layout.rows + ',1fr)">' + cells + '</div>' +
+        '<div class="pocket-grid" style="grid-template-columns:repeat(' + layout.cols + ',1fr);grid-template-rows:repeat(' + layout.rows + ',1fr)">' + cells + '</div>' +
       "</div>" +
     "</div>"
   );
@@ -2836,17 +2867,28 @@ function readBinderStyleFromForm() {
 
 function stylePreviewHtml(style, name) {
   const look = Object.assign({ name: name || "Binder" }, style);
+  const slots = binderSlots(look);
+  const pockets = [];
+  for (let i = 0; i < slots; i++) pockets.push('<span class="pocket"></span>');
   return (
     '<div class="style-preview" id="style-preview" aria-hidden="true">' +
       '<div class="sp-book" ' + binderLookAttrs(look) + '>' +
         '<div class="sp-cover"><div class="cover"><p>Zip binder</p><h2>' + escapeHtml(name || "Binder") + '</h2><div class="cover-rule"></div><p>Preview</p></div></div>' +
         '<div class="sp-page"><div class="page-face">' +
           '<div class="sp-header">Page 1 · add a name</div>' +
-          '<div class="sp-pockets">' + [0,1,2,3,4,5].map(function () { return '<span class="pocket"></span>'; }).join("") + "</div>" +
+          '<div class="sp-pockets">' + pockets.join("") + "</div>" +
         "</div></div>" +
       "</div>" +
     "</div>"
   );
+}
+
+function formSlotsPerPage() {
+  const el = document.querySelector('input[name="slots"]:checked');
+  if (el) return Number(el.value) === 12 ? 12 : 9;
+  const book = document.querySelector(".sp-book");
+  if (book && book.getAttribute("data-slots") === "12") return 12;
+  return 9;
 }
 
 function updateStylePreview() {
@@ -2854,7 +2896,7 @@ function updateStylePreview() {
   if (!el) return;
   const name = ($("#bf-name") && $("#bf-name").value.trim()) || ($("#bf-preview-name") && $("#bf-preview-name").value) || "Binder";
   const wrap = el.parentNode;
-  const html = stylePreviewHtml(readBinderStyleFromForm(), name);
+  const html = stylePreviewHtml(Object.assign(readBinderStyleFromForm(), { slotsPerPage: formSlotsPerPage() }), name);
   const tmp = document.createElement("div");
   tmp.innerHTML = html;
   wrap.replaceChild(tmp.firstChild, el);
@@ -2903,7 +2945,7 @@ function openNewBinder(editBinder) {
         '</div><input id="bf-custom" name="customCapacity" type="number" min="1" step="1" placeholder="Custom card count" style="margin-top:8px;display:none"></div>' +
         '<div class="field"><span class="label">Pockets per page</span><div class="choice-row">' +
           '<label class="choice"><input type="radio" name="slots" value="9" checked><span>9 pockets<small>3 × 3</small></span></label>' +
-          '<label class="choice"><input type="radio" name="slots" value="12"><span>12 pockets<small>4 rows × 3 columns</small></span></label>' +
+          '<label class="choice"><input type="radio" name="slots" value="12"><span>12 pockets<small>4 columns × 3 rows</small></span></label>' +
         "</div></div>" +
         binderStyleFieldsHtml({ name: "Vault X 360" })
       ) +
@@ -3476,7 +3518,9 @@ function onAppChange(event) {
       const nine = document.querySelector('input[name="slots"][value="9"]');
       if (nine) nine.checked = true;
     }
+    updateStylePreview();
   }
+  if (el.name === "slots") updateStylePreview();
   if (el.name === "import-dups" && state.importPreview) state.importPreview.dupMode = el.value;
   if (state.panel && el.getAttribute && el.getAttribute("data-role") === "edit-flag") state.panel.flags[el.getAttribute("data-flag")] = el.checked;
   if (el.getAttribute && el.getAttribute("data-role") === "tray-filter") {
@@ -3756,6 +3800,8 @@ window.__mtgBinder = {
   startPageEdit: startPageEdit,
   pageTitle: pageTitle,
   normalizeBinderRecord: normalizeBinderRecord,
+  layoutFor: layoutFor,
+  slotCoords: slotCoords,
   binderLook: binderLook,
   COVER_PRESETS: COVER_PRESETS,
   openCustomizeBinder: openCustomizeBinder,
