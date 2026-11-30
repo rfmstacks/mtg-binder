@@ -10,10 +10,11 @@ This is a static site: no build step. Open `index.html` through a web host (GitH
 
 1. Create a binder. Give it a name, pick 360 or 480 cards (or a custom size), and choose 9 pockets (3×3) or 12 pockets (4 rows × 3 columns).
 2. Import your collection from ManaBox (CSV or text), or paste a list. You can drop cards into a binder (pages fill in order) or into the Inbox, then drag them into pockets.
-3. Open the binder. On a phone you see one page at a time. On a wider screen, or a tablet on its side, you see a two-page spread. Drag a page corner, swipe, tap the arrows, or use the keyboard arrows to flip — it follows your finger.
+3. Open the binder. On a phone you see one page at a time. On a wider screen, or a tablet on its side, you see a two-page spread. Every page of the binder is there, including empty ones (a 360-card binder with 9 pockets has 40 pages). Flip with the large arrows on either side, by clicking the right page (forward) or the left page (back), by dragging a page corner, by swiping, or with the keyboard arrows. On the cover, clicking the leather also opens the book.
 4. Long-press a card on a phone (or drag it on a computer) to move it. Drop it on a pocket to move or swap. Drag to the edge of the page to turn while you hold the card. There is also a Tap mode: tap a card, then tap a pocket. Undo is on the toolbar (and Ctrl+Z / ⌘Z).
-5. Tap a card to edit it: name (with suggestions), printing, foil, condition, language, notes, or move it to another binder, page, or pocket.
+5. Tap a card to edit it: name (with suggestions), printing, foil, condition, language, purchase price, flags (misprint, altered, signed, proxy), notes, or move it to another binder, page, or pocket.
 6. Search for a card by name. The result shows the binder, the page, and the pocket. **Go to** opens the virtual binder on that page and highlights the card.
+7. The **Inbox** (and the inbox tray on an open binder) has a live search box: type a name, set code, or set name (accents and capitals do not matter). You can also filter by color, type, foil, rarity, or set, and sort the results. The count and a Clear button stay in view. Filtered cards still drag into pockets, and the filter stays while you flip pages.
 
 ## Import from ManaBox
 
@@ -24,9 +25,9 @@ This is a static site: no build step. Open `index.html` through a web host (GitH
 3. Tap the menu in the top-right corner and choose **Export**, then **CSV**.
 4. In Virtual Binder, tap **Import cards** and choose that file.
 
-The app reads the usual ManaBox columns: Binder Name, Binder Type, Name, Set code, Set name, Collector number, Foil (`normal` / `foil` / `etched`), Rarity, Quantity, ManaBox ID, Scryfall ID, Purchase price, Misprint, Altered, Condition, Language, Purchase price currency, and Added. If a Scryfall ID is present, that exact printing is used. Otherwise the app asks Scryfall in batches of 75. A quantity greater than 1 becomes separate cards, one per copy.
+The app reads the usual ManaBox columns: Binder Name, Binder Type, Name, Set code, Set name, Collector number, Foil (`normal` / `foil` / `etched`), Rarity, Quantity, ManaBox ID, Scryfall ID, Purchase price, Misprint, Altered, Signed, Condition, Language, Proxy, Purchase price currency, and Added. If a Scryfall ID is present, that exact printing is used. Otherwise the app asks Scryfall in batches of 75. A quantity greater than 1 becomes separate cards, one per copy. Purchase price, condition, language, and those flags are kept on each card and can be edited in the detail panel. Each binder shows a paid total and a Scryfall market total when prices are available.
 
-You can send everything to one binder (starting at a page and pocket you choose), to the Inbox, or into binders named like the ones in the CSV.
+When the file has a **Binder Name** column, **Keep ManaBox binders** is the default: one virtual binder is created per name, and decks (Binder Type = deck) get a Deck tag. You can still send everything to one binder or to the Inbox instead. If you import the same file again, the app offers to **Skip** copies you already have, **Update** them (refresh price, condition, and flags, keep the pocket), or **Add** them again.
 
 ### Text list
 
@@ -59,3 +60,7 @@ Push the files in this folder to a GitHub repository, then in the repo’s Setti
 ## Privacy
 
 Card photos (if you use the experimental scanner) are processed in your browser. Lookups go to the free [Scryfall](https://scryfall.com) card database. Your collection never leaves this device unless you export a backup.
+
+## Naming pages (v2.1)
+
+Tap or click a page title (e.g. "Page 12 · add a name"), type a name such as `Secret Lair – Bob Ross`, then press **Enter** or tap away to save. **Esc** cancels. The page number always stays: the header reads `Page 12 · Secret Lair – Bob Ross`. You can also use the page's **⋯** menu → *Rename page* / *Remove name*. Names are saved, shown in search results and Go to, and included in JSON/CSV backups (`page_name` column; a CSV with a `Page name` column restores them).

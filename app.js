@@ -15,7 +15,7 @@ const SCRYFALL_GAP_MS = 120;
 const SCRYFALL_COLLECTION_GAP_MS = 550; // collection endpoint is limited to 2/second
 const COLLECTION_BATCH = 75;
 const CARD_ASPECT = 63 / 88;
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.1.0";
 const THEME_KEY = "mtg-binder-theme";
 const LONG_PRESS_MS = 380;
 const EDGE_FLIP_MS = 600;
@@ -99,6 +99,38 @@ function slotLabel(card, binder) {
   const row = card.slotRow || Math.floor(card.slotIndex / layout.cols) + 1;
   const col = card.slotCol || (card.slotIndex % layout.cols) + 1;
   return "Pocket " + (card.slotIndex + 1) + " (row " + row + ", column " + col + ")";
+}
+
+function marketPrice(c) {
+  const p = c && c.prices;
+  if (!p) return null;
+  const raw = c.foil ? (p.usd_foil || p.usd) : (p.usd || p.usd_foil);
+  const n = parseFloat(raw);
+  return isFinite(n) ? n : null;
+}
+
+function binderValue(binder) {
+  let paid = 0, market = 0, paidCount = 0, marketCount = 0, currency = "";
+  cardsForBinder(binder.id).forEach(function (c) {
+    const v = parseFloat(c.purchasePrice);
+    if (isFinite(v) && v > 0) { paid += v; paidCount++; currency = currency || c.purchaseCurrency || "USD"; }
+    const m = marketPrice(c);
+    if (m != null) { market += m; marketCount++; }
+  });
+  return { paid: paid, market: market, paidCount: paidCount, marketCount: marketCount, currency: currency || "USD" };
+}
+
+function money(v, cur) {
+  const sym = !cur || cur === "USD" ? "$" : cur + " ";
+  return sym + v.toFixed(2);
+}
+
+function binderValueText(binder) {
+  const v = binderValue(binder);
+  const parts = [];
+  if (v.paidCount) parts.push("Paid " + money(v.paid, v.currency));
+  if (v.marketCount) parts.push("Market " + money(v.market, "USD"));
+  return parts.join(" · ");
 }
 
 function pageTitle(page) {
@@ -193,6 +225,10 @@ function normalizeCardRecord(c) {
   if (rec.rarity == null) rec.rarity = "";
   if (typeof rec.misprint !== "boolean") rec.misprint = false;
   if (typeof rec.altered !== "boolean") rec.altered = false;
+  if (typeof rec.signed !== "boolean") rec.signed = false;
+  if (typeof rec.proxy !== "boolean") rec.proxy = false;
+  if (!Array.isArray(rec.colors)) rec.colors = [];
+  if (rec.typeLine == null) rec.typeLine = "";
   if (rec.finish == null) rec.finish = rec.foil ? "foil" : "nonfoil";
   return rec;
 }
@@ -289,6 +325,10 @@ function normalizeCard(c) {
     finishes: Array.isArray(c.finishes) ? c.finishes.slice() : [],
     rarity: c.rarity || "",
     prices: { usd: prices.usd || null, usd_foil: prices.usd_foil || null },
+    colors: Array.isArray(c.colors) ? c.colors.slice() : (Array.isArray(face.colors) ? face.colors.slice() : []),
+    colorIdentity: Array.isArray(c.color_identity) ? c.color_identity.slice() : [],
+    typeLine: c.type_line || face.type_line || "",
+    cmc: typeof c.cmc === "number" ? c.cmc : null,
   };
 }
 
@@ -503,17 +543,36 @@ function mapCsvColumns(header) {
     else if (["manabox id", "manabox_id", "mana box id"].indexOf(n) !== -1) map.manaBoxId = i;
     else if (["scryfall id", "scryfall_id", "scryfallid"].indexOf(n) !== -1) map.scryfallId = i;
     else if (["purchase price", "purchase_price", "price paid"].indexOf(n) !== -1) map.purchasePrice = i;
-    else if (["purchase price currency", "purchase currency", "purchase_price_currency", "currency"].indexOf(n) !== -1) map.purchaseCurrency = i;
+    else if (["purchase price currency", "purchase currency", "purchase_price_currency", "purchase_currency", "currency"].indexOf(n) !== -1) map.purchaseCurrency = i;
     else if (n === "misprint") map.misprint = i;
     else if (n === "altered") map.altered = i;
+    else if (n === "signed") map.signed = i;
+    else if (n === "proxy") map.proxy = i;
     else if (n === "condition") map.condition = i;
     else if (n === "language" || n === "lang") map.language = i;
-    else if (["binder name", "binder", "binder_name"].indexOf(n) !== -1) map.binderName = i;
-    else if (["binder type", "binder_type"].indexOf(n) !== -1) map.binderType = i;
+    else if (["binder name", "binder_name", "manabox binder", "manabox_binder"].indexOf(n) !== -1) map.binderName = i;
+    else if (n === "binder" && map.binderName == null) map.binderName = i;
+    else if (["binder type", "binder_type", "manabox binder type", "manabox_binder_type"].indexOf(n) !== -1) map.binderType = i;
+    else if (["card name", "card_name"].indexOf(n) !== -1) map.name = i;
     else if (n === "added" || n === "date added") map.added = i;
     else if (n === "notes" || n === "note") map.notes = i;
+    else if (["page name", "page_name", "pagename"].indexOf(n) !== -1) map.pageName = i;
+    else if (["page number", "page_number", "page"].indexOf(n) !== -1 && map.pageNumber == null) map.pageNumber = i;
   });
   return map;
+}
+
+// ManaBox writes "near_mint", "lightly_played", ...; the app stores NM / LP / ...
+function normalizeCondition(raw) {
+  const v = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!v) return "";
+  const map = {
+    mint: "NM", near_mint: "NM", nm: "NM", m: "NM",
+    excellent: "LP", lightly_played: "LP", light_played: "LP", lp: "LP", good: "LP",
+    played: "MP", moderately_played: "MP", mp: "MP",
+    heavily_played: "HP", hp: "HP", poor: "DMG", damaged: "DMG", dmg: "DMG",
+  };
+  return map[v] || String(raw).trim().toUpperCase();
 }
 
 function cell(row, index) {
@@ -552,12 +611,16 @@ function parseManaBoxCsv(text) {
       purchaseCurrency: cell(row, map.purchaseCurrency),
       misprint: /^(true|yes|1)$/i.test(cell(row, map.misprint)),
       altered: /^(true|yes|1)$/i.test(cell(row, map.altered)),
-      condition: cell(row, map.condition),
+      signed: /^(true|yes|1)$/i.test(cell(row, map.signed)),
+      proxy: /^(true|yes|1)$/i.test(cell(row, map.proxy)),
+      condition: normalizeCondition(cell(row, map.condition)),
       language: cell(row, map.language),
       binderName: cell(row, map.binderName),
       binderType: cell(row, map.binderType) || "binder",
       added: cell(row, map.added),
       notes: cell(row, map.notes),
+      pageName: cell(row, map.pageName),
+      sourcePageNumber: cell(row, map.pageNumber),
       line: r + 1,
     };
     drafts.push(draft);
@@ -657,6 +720,10 @@ const state = {
   trayOpen: false,
   importPreview: null,
   theme: "dark",
+  pageEdit: null,
+  trayFilter: loadTrayFilter(),
+  trayLimit: 200,
+  lastImport: null,
 };
 
 function binderById(id) { return state.binders.find(function (b) { return b.id === id; }) || null; }
@@ -685,8 +752,13 @@ function binderMode() {
   return "single";
 }
 
+// Every page of the physical binder is reachable, including empty ones.
+function totalPages(binder) {
+  return Math.max(maxPageNumber(binder), expectedPages(binder));
+}
+
 function viewCount(binder, mode) {
-  const n = maxPageNumber(binder);
+  const n = totalPages(binder);
   if (mode === "single") return n + 1; // 0 = cover
   return 1 + Math.ceil(Math.max(0, n - 1) / 2);
 }
@@ -696,9 +768,12 @@ function spreadFor(binder, viewIndex, mode) {
     if (viewIndex <= 0) return { left: "cover", right: null, label: "Cover" };
     return { left: null, right: viewIndex, label: "Page " + viewIndex };
   }
+  const n = totalPages(binder);
   if (viewIndex <= 0) return { left: "cover", right: 1, label: "Cover · Page 1" };
   const first = viewIndex * 2;
-  return { left: first, right: first + 1, label: "Pages " + first + "–" + (first + 1) };
+  const second = first + 1;
+  if (second > n) return { left: first, right: null, label: "Page " + first };
+  return { left: first, right: second, label: "Pages " + first + "–" + second };
 }
 
 function viewIndexForPage(binder, pageNumber, mode) {
@@ -752,13 +827,14 @@ function render() {
   else if (route.name === "scan") renderScan(app);
   else renderBinders(app);
   if (state.panel) renderPanel();
+  updateTrayCount();
 }
 
 function renderBinders(app) {
   const trayCount = trayCards().length;
   const cards = state.binders.map(function (binder) {
     const count = cardsForBinder(binder.id).length;
-    const pages = pagesFor(binder.id).length;
+    const pages = totalPages(binder);
     const cap = binder.capacity || 360;
     const pct = Math.min(100, Math.round((count / cap) * 100));
     return (
@@ -769,11 +845,12 @@ function renderBinders(app) {
             '<button type="button" class="icon-btn" data-action="binder-menu" data-id="' + binder.id + '" aria-label="Binder options">⋯</button>' +
             (state.openMenu === binder.id ? binderMenu(binder) : "") +
           "</div>" +
-          "<h2>" + escapeHtml(binder.name) + "</h2>" +
+          "<h2>" + escapeHtml(binder.name) + (binder.tag === "deck" ? ' <span class="tag-chip">Deck</span>' : "") + "</h2>" +
           '<p class="binder-meta">' + (binder.slotsPerPage || 9) + " pockets · " +
             pages + " page" + (pages === 1 ? "" : "s") + " · " + cap + "-card binder</p>" +
           '<div class="meter"><div class="meter-track"><div class="meter-fill' + (count > cap ? " is-over" : "") + '" style="width:' + pct + '%"></div></div>' +
             "<span>" + count + " / " + cap + "</span></div>" +
+          (binderValueText(binder) ? '<p class="binder-meta binder-value">' + escapeHtml(binderValueText(binder)) + "</p>" : "") +
         "</div>" +
       "</a>"
     );
@@ -825,15 +902,165 @@ function renderInbox(app) {
       '<p class="lede">Cards that are not in a pocket yet. Open a binder and drag them onto a page, or import straight into a binder from the start.</p></div>' +
       '<button type="button" class="btn btn-primary" data-action="import-open">Import cards</button></div>' +
     (cards.length
-      ? '<div class="tray-list" data-tray="1">' + cards.map(trayCardHtml).join("") + "</div>" +
+      ? trayFilterHtml() + '<div class="tray-list" id="tray-list" data-tray="1">' + trayListHtml() + "</div>" +
         '<p class="hint">Long-press on a phone to pick a card up, then drop it on a pocket after you open a binder. Or use “tap to move” there.</p>'
       : '<div class="empty-state"><h2>The inbox is empty</h2><p>Imported cards land here if you do not choose a binder, and whenever a binder runs out of room.</p></div>');
+}
+
+// ---------- Inbox search and filters ----------
+
+const TRAY_FILTER_KEY = "mtg-binder-tray-filter";
+const COLOR_LABELS = { W: "White", U: "Blue", B: "Black", R: "Red", G: "Green", C: "Colorless", M: "Multicolor" };
+const TYPE_OPTIONS = ["Creature", "Instant", "Sorcery", "Artifact", "Enchantment", "Planeswalker", "Land", "Battle"];
+const RARITY_ORDER = { common: 0, uncommon: 1, rare: 2, mythic: 3, special: 4, bonus: 5 };
+
+function defaultTrayFilter() { return { q: "", color: "", type: "", foil: "", rarity: "", set: "", sort: "name" }; }
+
+function loadTrayFilter() {
+  try {
+    const raw = sessionStorage.getItem(TRAY_FILTER_KEY);
+    if (raw) return Object.assign(defaultTrayFilter(), JSON.parse(raw));
+  } catch (err) {}
+  return defaultTrayFilter();
+}
+
+function saveTrayFilter() {
+  try { sessionStorage.setItem(TRAY_FILTER_KEY, JSON.stringify(state.trayFilter)); } catch (err) {}
+}
+
+// Lowercase, strip accents and punctuation so "seance", "Séance" and "SÉANCE" all match.
+function foldText(v) {
+  return String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+const foldCache = new Map();
+function cardSearchText(c) {
+  const key = c.id + "|" + c.name + "|" + c.set;
+  let v = foldCache.get(key);
+  if (v == null) {
+    v = " " + foldText(c.name) + " | " + foldText(c.set) + " | " + foldText(c.setName) + " | " + foldText(c.typeLine) + " ";
+    foldCache.set(key, v);
+  }
+  return v;
+}
+
+function cardColorCode(c) {
+  const cols = (c.colors && c.colors.length ? c.colors : []);
+  if (cols.length > 1) return "M";
+  if (cols.length === 1) return cols[0];
+  if (/\bland\b/i.test(c.typeLine || "")) return "L";
+  return c.typeLine ? "C" : "";
+}
+
+function trayFilterActive(f) {
+  return !!(f.q || f.color || f.type || f.foil || f.rarity || f.set);
+}
+
+function filteredTray() {
+  const f = state.trayFilter;
+  const words = foldText(f.q).split(" ").filter(Boolean);
+  const all = trayCards();
+  let list = all.filter(function (c) {
+    if (words.length) {
+      const hay = cardSearchText(c);
+      for (let i = 0; i < words.length; i++) if (hay.indexOf(words[i]) === -1) return false;
+    }
+    if (f.foil === "foil" && !c.foil) return false;
+    if (f.foil === "nonfoil" && c.foil) return false;
+    if (f.rarity && String(c.rarity || "").toLowerCase() !== f.rarity) return false;
+    if (f.set && String(c.set || "").toUpperCase() !== f.set) return false;
+    if (f.type && (c.typeLine || "").toLowerCase().indexOf(f.type.toLowerCase()) === -1) return false;
+    if (f.color) {
+      const code = cardColorCode(c);
+      if (f.color === "M") { if (code !== "M") return false; }
+      else if (f.color === "C") { if (code !== "C" && code !== "L") return false; }
+      else if ((c.colors || []).indexOf(f.color) === -1) return false;
+    }
+    return true;
+  });
+  const sort = f.sort || "name";
+  const byName = function (a, b) { return String(a.name).localeCompare(String(b.name)); };
+  const cmp = {
+    name: byName,
+    set: function (a, b) { return String(a.set).localeCompare(String(b.set)) || String(a.collectorNumber).localeCompare(String(b.collectorNumber), undefined, { numeric: true }) || byName(a, b); },
+    rarity: function (a, b) { return ((RARITY_ORDER[b.rarity] || 0) - (RARITY_ORDER[a.rarity] || 0)) || byName(a, b); },
+    color: function (a, b) { return "WUBRGMCL".indexOf(cardColorCode(a) || "Z") - "WUBRGMCL".indexOf(cardColorCode(b) || "Z") || byName(a, b); },
+    price: function (a, b) { return (marketPrice(b) || 0) - (marketPrice(a) || 0) || byName(a, b); },
+    added: function (a, b) { return String(b.dateAdded || "").localeCompare(String(a.dateAdded || "")) || byName(a, b); },
+  }[sort] || byName;
+  list.sort(cmp);
+  return { list: list, total: all.length };
+}
+
+function trayFilterHtml() {
+  const f = state.trayFilter;
+  const tray = trayCards();
+  const sets = {};
+  tray.forEach(function (c) { if (c.set) sets[c.set] = c.setName || c.set; });
+  const setOpts = Object.keys(sets).sort().map(function (code) {
+    return '<option value="' + escapeHtml(code) + '"' + (f.set === code ? " selected" : "") + ">" + escapeHtml(code + " · " + sets[code]) + "</option>";
+  }).join("");
+  const sel = function (key, label, opts) {
+    return '<label class="tf-select"><span class="sr-only">' + label + '</span><select data-role="tray-filter" data-key="' + key + '" aria-label="' + label + '">' + opts + "</select></label>";
+  };
+  const o = function (v, label, cur) { return '<option value="' + v + '"' + (cur === v ? " selected" : "") + ">" + label + "</option>"; };
+  const chips = ["W", "U", "B", "R", "G", "C", "M"].map(function (k) {
+    return '<button type="button" class="tf-chip mana-' + k + (f.color === k ? " is-on" : "") + '" data-action="tray-color" data-color="' + k + '" aria-pressed="' + (f.color === k) + '" title="' + COLOR_LABELS[k] + '">' + k + "</button>";
+  }).join("");
+  return (
+    '<div class="tray-filter" id="tray-filter">' +
+      '<div class="tf-row">' +
+        '<div class="tf-search"><input type="search" id="tray-q" data-role="tray-q" placeholder="Search inbox: name, set code or set name" value="' + escapeHtml(f.q || "") + '" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-label="Search the inbox"></div>' +
+        '<span class="tf-count" id="tray-count" aria-live="polite"></span>' +
+        '<button type="button" class="btn btn-ghost tf-clear" data-action="tray-clear"' + (trayFilterActive(f) ? "" : " hidden") + ">Clear</button>" +
+      "</div>" +
+      '<div class="tf-row tf-quick">' +
+        '<div class="tf-chips" role="group" aria-label="Color">' + chips + "</div>" +
+        sel("type", "Type", o("", "Any type", f.type) + TYPE_OPTIONS.map(function (t) { return o(t, t, f.type); }).join("")) +
+        sel("foil", "Finish", o("", "Foil or not", f.foil) + o("foil", "Foil only", f.foil) + o("nonfoil", "Non-foil only", f.foil)) +
+        sel("rarity", "Rarity", o("", "Any rarity", f.rarity) + ["common", "uncommon", "rare", "mythic", "special"].map(function (r) { return o(r, r.charAt(0).toUpperCase() + r.slice(1), f.rarity); }).join("")) +
+        sel("set", "Set", o("", "Any set", f.set) + setOpts) +
+        sel("sort", "Sort", o("name", "Sort: name", f.sort) + o("set", "Sort: set", f.sort) + o("rarity", "Sort: rarity", f.sort) + o("color", "Sort: color", f.sort) + o("price", "Sort: price", f.sort) + o("added", "Sort: newest", f.sort)) +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function trayListHtml() {
+  const r = filteredTray();
+  const shown = r.list.slice(0, state.trayLimit);
+  state.trayShown = { count: r.list.length, total: r.total };
+  let html = shown.map(trayCardHtml).join("");
+  if (!r.list.length) html = '<p class="hint tf-empty">No inbox cards match. <button type="button" class="btn btn-ghost" data-action="tray-clear">Clear filters</button></p>';
+  if (r.list.length > shown.length) html += '<button type="button" class="btn tf-more" data-action="tray-more">Show ' + Math.min(200, r.list.length - shown.length) + " more (" + (r.list.length - shown.length) + " left)</button>";
+  return html;
+}
+
+function updateTrayCount() {
+  const el = $("#tray-count");
+  const info = state.trayShown || { count: 0, total: 0 };
+  if (el) el.textContent = trayFilterActive(state.trayFilter) ? info.count + " of " + info.total : info.total + " card" + (info.total === 1 ? "" : "s");
+  const clear = document.querySelector('#tray-filter [data-action="tray-clear"]');
+  if (clear) clear.hidden = !trayFilterActive(state.trayFilter);
+}
+
+// Update only the list so the search box keeps focus while typing.
+function updateTrayList() {
+  const list = $("#tray-list");
+  if (!list) { render(); return; }
+  list.innerHTML = trayListHtml();
+  updateTrayCount();
+  $$("#tray-filter .tf-chip").forEach(function (b) {
+    const on = b.getAttribute("data-color") === state.trayFilter.color;
+    b.classList.toggle("is-on", on);
+    b.setAttribute("aria-pressed", String(on));
+  });
 }
 
 function trayCardHtml(card) {
   return (
     '<div class="tray-card' + (card.foil ? " is-foil" : "") + (state.selectedCardId === card.id ? " is-selected" : "") +
-      '" data-card="' + card.id + '" data-from="tray" title="' + escapeHtml(card.name) + '">' +
+      '" data-card="' + card.id + '" data-from="tray" title="' + escapeHtml(card.name + (card.set ? " (" + card.set + ")" : "")) + '">' +
       (card.imageSmall || card.imageUrl
         ? '<img src="' + escapeHtml(card.imageSmall || card.imageUrl) + '" alt="' + escapeHtml(card.name) + '" loading="lazy">'
         : "") +
@@ -862,8 +1089,9 @@ function renderReader(app, id) {
     '<div class="reader">' +
       '<div class="reader-bar">' +
         '<a class="btn btn-ghost" href="#/binders" aria-label="Back to binders">←</a>' +
-        "<h1>" + escapeHtml(binder.name) + "</h1>" +
-        '<span class="page-indicator">' + escapeHtml(spread.label) + " of " + maxPageNumber(binder) + " pages</span>" +
+        "<h1>" + escapeHtml(binder.name) + (binder.tag === "deck" ? ' <span class="tag-chip">Deck</span>' : "") + "</h1>" +
+        '<span class="page-indicator">' + escapeHtml(spread.label) + " of " + totalPages(binder) + " pages</span>" +
+        (binderValueText(binder) ? '<span class="page-indicator value-chip" title="Purchase price total · market value (Scryfall)">' + escapeHtml(binderValueText(binder)) + "</span>" : "") +
         '<button type="button" class="icon-btn" data-action="undo" ' + (state.undo.length ? "" : "disabled") + ' aria-label="Undo last move" title="Undo">↺</button>' +
         '<button type="button" class="icon-btn' + (state.tapMove ? " is-on" : "") + '" data-action="toggle-tap-move" aria-label="Tap to move cards" title="Tap to move">' + (state.tapMove ? "Tap" : "Drag") + "</button>" +
         '<button type="button" class="icon-btn' + (state.trayOpen ? " is-on" : "") + '" data-action="toggle-tray" aria-label="Inbox tray">Inbox' + (tray.length ? " " + tray.length : "") + "</button>" +
@@ -871,13 +1099,13 @@ function renderReader(app, id) {
         (state.openMenu === "reader-" + binder.id ? readerMenu(binder) : "") +
       "</div>" +
       '<div class="binder-stage" id="binder-stage">' +
-        '<button type="button" class="flip-nav is-prev" data-action="flip-back" ' + (state.viewIndex <= 0 ? "disabled" : "") + ' aria-label="Previous page">‹</button>' +
+        '<button type="button" class="flip-nav is-prev" data-action="flip-back" ' + (state.viewIndex <= 0 ? "disabled" : "") + ' aria-label="Previous page" title="Previous page (←)"><span aria-hidden="true">‹</span></button>' +
         bookHtml(binder, spread, mode) +
-        '<button type="button" class="flip-nav is-next" data-action="flip-forward" ' + (state.viewIndex >= total - 1 ? "disabled" : "") + ' aria-label="Next page">›</button>' +
+        '<button type="button" class="flip-nav is-next" data-action="flip-forward" ' + (state.viewIndex >= total - 1 ? "disabled" : "") + ' aria-label="Next page" title="Next page (→)"><span aria-hidden="true">›</span></button>' +
       "</div>" +
       (state.trayOpen
         ? '<div class="tray-dock" data-tray="1"><h2>Inbox — drag onto a pocket</h2>' +
-          (tray.length ? '<div class="tray-list">' + tray.map(trayCardHtml).join("") + "</div>" : '<p class="hint">The inbox is empty.</p>') +
+          (tray.length ? trayFilterHtml() + '<div class="tray-list" id="tray-list">' + trayListHtml() + "</div>" : '<p class="hint">The inbox is empty.</p>') +
           "</div>"
         : "") +
     "</div>";
@@ -937,8 +1165,11 @@ function prevLeftPage(binder, spread, mode) {
 }
 
 function pagePaneHtml(binder, which, extraClass, isSpread) {
-  if (which == null || which === 0 && extraClass.indexOf("under") !== -1) {
-    if (which === 0 || which == null) return "";
+  if (which == null || which === 0) {
+    if (isSpread && String(extraClass).indexOf("right") !== -1) {
+      return '<div class="page ' + extraClass + ' is-endpaper" data-side="right"><div class="page-face page-endpaper"></div></div>';
+    }
+    return "";
   }
   const side = extraClass.indexOf("left") !== -1 ? "left" : "right";
   if (which === "cover" || which === 0) {
@@ -965,11 +1196,84 @@ function pagePaneHtml(binder, which, extraClass, isSpread) {
   return (
     '<div class="page ' + extraClass + '" data-side="' + side + '" data-page-number="' + n + '">' +
       '<div class="page-face">' +
-        '<div class="page-header"><strong>' + escapeHtml(pageTitle(page)) + "</strong><span>" + escapeHtml(binder.name) + "</span></div>" +
+        pageHeaderHtml(binder, page, n, extraClass.indexOf("under") === -1) +
         '<div class="pocket-grid" style="grid-template-rows:repeat(' + layout.rows + ',1fr)">' + cells + '</div>' +
       "</div>" +
     "</div>"
   );
+}
+
+// Page header: "Page 12 · Name". Tap the title to rename it in place.
+function pageHeaderHtml(binder, page, n, interactive) {
+  const editing = interactive && state.pageEdit && state.pageEdit.binderId === binder.id && state.pageEdit.pageNumber === n;
+  const name = page.name || "";
+  let title;
+  if (editing) {
+    title = '<span class="page-title-edit"><span class="page-num">Page ' + n + ' ·</span>' +
+      '<input class="page-name-input" data-role="page-name" data-page-number="' + n + '" maxlength="120" ' +
+      'value="' + escapeHtml(state.pageEdit.value) + '" placeholder="Name this page" aria-label="Name for page ' + n + '" ' +
+      'enterkeyhint="done" autocomplete="off"></span>';
+  } else if (interactive) {
+    title = '<button type="button" class="page-title" data-action="edit-page-name" data-page-number="' + n + '" ' +
+      'title="Tap to name this page" aria-label="Page ' + n + (name ? ", " + escapeHtml(name) : "") + '. Tap to rename.">' +
+      '<span class="page-num">Page ' + n + "</span>" +
+      (name ? '<span class="page-sep"> · </span><span class="page-name">' + escapeHtml(name) + "</span>"
+            : '<span class="page-name is-empty"> · add a name</span>') +
+      "</button>";
+  } else {
+    title = "<strong>" + escapeHtml(pageTitle(page)) + "</strong>";
+  }
+  const menuKey = "page-" + n;
+  const menu = interactive
+    ? '<span class="page-menu-wrap"><button type="button" class="page-menu-btn" data-action="page-menu" data-page-number="' + n + '" aria-label="Page ' + n + ' options">⋯</button>' +
+      (state.openMenu === menuKey
+        ? '<div class="menu-pop" role="menu"><button type="button" class="menu-item" data-action="edit-page-name" data-page-number="' + n + '">Rename page</button>' +
+          (name ? '<button type="button" class="menu-item" data-action="clear-page-name" data-page-number="' + n + '">Remove name</button>' : "") +
+          "</div>"
+        : "") + "</span>"
+    : "";
+  return '<div class="page-header" data-page-header="' + n + '">' + title + '<span class="page-header-right"><span class="page-binder">' + escapeHtml(binder.name) + "</span>" + menu + "</span></div>";
+}
+
+async function savePageName(binderId, n, value) {
+  const name = String(value || "").trim().slice(0, 120);
+  const page = pageByNumber(binderId, n) || await ensurePage(binderId, n);
+  page.name = name;
+  await storePut("pages", page);
+  const related = state.cards.filter(function (c) { return c.pageId === page.id; });
+  related.forEach(function (c) { c.pageName = name; });
+  await storePutMany("cards", related);
+  await reloadCollection();
+  return page;
+}
+
+function startPageEdit(n) {
+  const binder = binderById(state.route.id);
+  if (!binder) return;
+  const page = pageByNumber(binder.id, n);
+  state.openMenu = null;
+  state.pageEdit = { binderId: binder.id, pageNumber: n, value: page ? (page.name || "") : "" };
+  render();
+  const input = document.querySelector('.page-name-input[data-page-number="' + n + '"]');
+  if (input) { input.focus(); input.select(); }
+}
+
+async function commitPageEdit() {
+  const e = state.pageEdit;
+  if (!e || e.saving) return;
+  e.saving = true;
+  const input = document.querySelector('.page-name-input[data-page-number="' + e.pageNumber + '"]');
+  const value = input ? input.value : e.value;
+  await savePageName(e.binderId, e.pageNumber, value);
+  state.pageEdit = null;
+  render();
+  toast(String(value).trim() ? "Page " + e.pageNumber + " named." : "Page " + e.pageNumber + " name removed.");
+}
+
+function cancelPageEdit() {
+  if (!state.pageEdit) return;
+  state.pageEdit = null;
+  render();
 }
 
 function pocketCardHtml(card) {
@@ -997,7 +1301,9 @@ function coverHtml(binder) {
 }
 
 function curlHitsHtml(spread, mode) {
-  const canForward = true;
+  const binder = binderById(state.route.id);
+  const total = binder ? viewCount(binder, mode) : 1;
+  const canForward = state.viewIndex < total - 1;
   const canBack = state.viewIndex > 0;
   let html = "";
   if (spread.right || (mode === "single" && spread.left !== "cover") || spread.left === "cover") {
@@ -1123,6 +1429,7 @@ function animateFlipTo(target, thenCommit) {
 
 function flipBy(direction) {
   if (state.flip.active || state.flip.animating) return;
+  if (state.pageEdit) { state.pageEdit = null; }
   if (prefersReducedMotion()) {
     const binder = binderById(state.route.id);
     if (!binder) return;
@@ -1159,7 +1466,7 @@ function renderSearch(app) {
     const binder = binderById(card.binderId);
     const page = pageById(card.pageId);
     const loc = card.binderId
-      ? ((binder ? binder.name : "Binder") + " · " + (page ? pageTitle(page) : ("Page " + (card.pageNumber || "?"))) + " · " + slotLabel(card, binder))
+      ? ((binder ? binder.name : "Binder") + " · " + pageTitle(page || { pageNumber: card.pageNumber, name: card.pageName }) + " · " + slotLabel(card, binder))
       : "Inbox — not in a pocket yet";
     return (
       '<div class="search-hit">' +
@@ -1287,6 +1594,9 @@ function openCardPanel(id) {
     condition: card.condition || "",
     language: card.language || "",
     notes: card.notes || "",
+    purchasePrice: card.purchasePrice || "",
+    purchaseCurrency: card.purchaseCurrency || "",
+    flags: { misprint: !!card.misprint, altered: !!card.altered, signed: !!card.signed, proxy: !!card.proxy },
     moveBinder: card.binderId || "",
     movePage: card.pageNumber || 1,
     moveSlot: (card.slotIndex != null ? card.slotIndex + 1 : 1),
@@ -1327,7 +1637,7 @@ function renderPanel() {
   const binder = binderById(card.binderId);
   const page = pageById(card.pageId);
   const loc = card.binderId
-    ? ((binder ? binder.name : "Binder") + " · " + (page ? pageTitle(page) : ("Page " + card.pageNumber)) + " · " + slotLabel(card, binder))
+    ? ((binder ? binder.name : "Binder") + " · " + pageTitle(page || { pageNumber: card.pageNumber, name: card.pageName }) + " · " + slotLabel(card, binder))
     : "Inbox";
   const binderOpts = '<option value="">Inbox</option>' + state.binders.map(function (b) {
     return '<option value="' + b.id + '"' + (p.moveBinder === b.id ? " selected" : "") + ">" + escapeHtml(b.name) + "</option>";
@@ -1351,8 +1661,25 @@ function renderPanel() {
         '<select id="edit-cond" data-role="edit-cond">' + conditionOptions(p.condition) + "</select></div>" +
       '<div class="field"><label for="edit-lang">Language</label>' +
         '<select id="edit-lang" data-role="edit-lang">' + languageOptions(p.language) + "</select></div>" +
+      '<div class="row">' +
+        '<div class="field" style="flex:1"><label for="edit-price">Purchase price</label>' +
+          '<input id="edit-price" data-role="edit-price" inputmode="decimal" value="' + escapeHtml(p.purchasePrice) + '" placeholder="0.00"></div>' +
+        '<div class="field" style="flex:0 0 96px"><label for="edit-currency">Currency</label>' +
+          '<input id="edit-currency" data-role="edit-currency" maxlength="4" value="' + escapeHtml(p.purchaseCurrency) + '" placeholder="USD"></div>' +
+      "</div>" +
+      '<div class="field"><span class="label">Flags</span><div class="flag-row">' +
+        ["misprint", "altered", "signed", "proxy"].map(function (k) {
+          return '<label class="flag"><input type="checkbox" id="edit-' + k + '" data-role="edit-flag" data-flag="' + k + '"' + (p.flags[k] ? " checked" : "") + "> " + k.charAt(0).toUpperCase() + k.slice(1) + "</label>";
+        }).join("") +
+      "</div></div>" +
       '<div class="field"><label for="edit-notes">Notes</label>' +
         '<textarea id="edit-notes" data-role="edit-notes" rows="3">' + escapeHtml(p.notes) + "</textarea></div>" +
+      '<p class="muted meta-line">' + escapeHtml([
+        card.dateAdded ? "Added " + formatDate(card.dateAdded) : "",
+        card.manaBoxId ? "ManaBox ID " + card.manaBoxId : "",
+        card.sourceBinderName ? "ManaBox " + (card.sourceBinderType || "binder") + ": " + card.sourceBinderName : "",
+        card.typeLine || "",
+      ].filter(Boolean).join(" · ")) + "</p>" +
       "<h3>Move</h3>" +
       '<div class="field"><label for="move-binder">Binder</label><select id="move-binder" data-role="move-binder">' + binderOpts + "</select></div>" +
       '<div class="row">' +
@@ -1402,6 +1729,12 @@ function printGridHtml(prints, selectedId) {
       (pr.imageSmall ? '<img src="' + escapeHtml(pr.imageSmall) + '" alt="">' : "") +
       "<small>" + escapeHtml(pr.set + " #" + pr.collectorNumber) + "</small></button>";
   }).join("") + "</div>";
+}
+
+function formatDate(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
 function conditionOptions(cur) {
@@ -1497,6 +1830,12 @@ async function saveCardEdit() {
   card.condition = ($("#edit-cond") && $("#edit-cond").value) || "";
   card.language = ($("#edit-lang") && $("#edit-lang").value) || "";
   card.notes = ($("#edit-notes") && $("#edit-notes").value) || "";
+  if ($("#edit-price")) card.purchasePrice = $("#edit-price").value.trim().replace(",", ".");
+  if ($("#edit-currency")) card.purchaseCurrency = $("#edit-currency").value.trim().toUpperCase();
+  ["misprint", "altered", "signed", "proxy"].forEach(function (k) {
+    const el = $("#edit-" + k);
+    if (el) card[k] = !!el.checked;
+  });
   const destBinder = $("#move-binder") && $("#move-binder").value;
   const destPage = Number($("#move-page") && $("#move-page").value);
   const destSlot = Number($("#move-slot") && $("#move-slot").value) - 1;
@@ -1794,6 +2133,7 @@ function openImportModal(opts) {
     state.importPreview.binderId = preferredBinder;
     if (!state.importPreview.dest) state.importPreview.dest = "binder";
   }
+  refreshImportParse();
   const prev = state.importPreview;
   const binderOpts = state.binders.map(function (b) {
     return '<option value="' + b.id + '"' + (prev.binderId === b.id ? " selected" : "") + ">" + escapeHtml(b.name) + "</option>";
@@ -1815,8 +2155,9 @@ function openImportModal(opts) {
       '<div class="choice-row">' +
         '<label class="choice"><input type="radio" name="import-dest" value="tray"' + (prev.dest === "tray" ? " checked" : "") + '><span>Inbox<small>drag into pockets later</small></span></label>' +
         '<label class="choice"><input type="radio" name="import-dest" value="binder"' + (prev.dest === "binder" ? " checked" : "") + '><span>A binder<small>fill pages in order</small></span></label>' +
-        '<label class="choice"><input type="radio" name="import-dest" value="manabox"' + (prev.dest === "manabox" ? " checked" : "") + '><span>ManaBox binders<small>use names from the CSV</small></span></label>' +
+        '<label class="choice"><input type="radio" name="import-dest" value="manabox"' + (prev.dest === "manabox" ? " checked" : "") + '><span>Keep ManaBox binders<small>' + (manaBoxBinderSummary(parsed) || "one binder per ManaBox binder or deck") + '</small></span></label>' +
       "</div></div>" +
+      duplicatesChoiceHtml(prev) +
     '<div id="import-binder-opts" style="' + (prev.dest === "binder" ? "" : "display:none") + '">' +
       '<div class="field"><label for="import-binder">Binder</label><select id="import-binder">' +
         (binderOpts || '<option value="">Create a new binder first</option>') + "</select></div>" +
@@ -1838,6 +2179,40 @@ function refreshImportParse() {
   if (!prev) return;
   if (prev.text && prev.text.trim()) prev.parsed = detectAndParse(prev.text, prev.fileName);
   else prev.parsed = null;
+  prev.dupCount = 0;
+  if (prev.parsed && prev.parsed.drafts && prev.parsed.drafts.length) {
+    // ManaBox CSV with a Binder Name column: keep its binders unless the user picked something else.
+    if (!prev.destTouched && prev.parsed.drafts.some(function (d) { return d.binderName; })) prev.dest = "manabox";
+    prev.dupCount = planDuplicates(expandQuantities(prev.parsed.drafts)).dups.length;
+  }
+}
+
+function manaBoxBinderSummary(parsed) {
+  if (!parsed || !parsed.drafts) return "";
+  const names = {};
+  let decks = 0;
+  parsed.drafts.forEach(function (d) {
+    if (!d.binderName || names[d.binderName]) return;
+    names[d.binderName] = true;
+    if (String(d.binderType || "").toLowerCase() === "deck") decks++;
+  });
+  const n = Object.keys(names).length;
+  if (!n) return "";
+  return n + " binder" + (n === 1 ? "" : "s") + (decks ? " (" + decks + " deck" + (decks === 1 ? "" : "s") + ")" : "") + " from the file";
+}
+
+function duplicatesChoiceHtml(prev) {
+  if (!prev.dupCount) return "";
+  const mode = prev.dupMode || "skip";
+  const opt = function (v, label, small) {
+    return '<label class="choice"><input type="radio" name="import-dups" value="' + v + '"' + (mode === v ? " checked" : "") + "><span>" + label + "<small>" + small + "</small></span></label>";
+  };
+  return '<div class="field dup-field"><span class="label">' + prev.dupCount + " card" + (prev.dupCount === 1 ? " is" : "s are") + " already in your collection</span>" +
+    '<div class="choice-row">' +
+      opt("skip", "Skip them", "import only new cards") +
+      opt("replace", "Update them", "refresh price, condition… keep pockets") +
+      opt("add", "Add again", "import every copy") +
+    "</div></div>";
 }
 
 async function runImport() {
@@ -1851,7 +2226,6 @@ async function runImport() {
 
   if (destKind === "binder" && !prev.binderId) return toast("Choose a binder, or create one first.");
 
-  const expanded = expandQuantities(prev.parsed.drafts);
   const progress = $("#import-progress");
   const runBtn = document.querySelector('[data-action="import-run"]');
   if (runBtn) runBtn.disabled = true;
@@ -1860,84 +2234,173 @@ async function runImport() {
     const pct = total ? Math.round((cur / total) * 100) : 0;
     progress.innerHTML = '<div class="progress-line"><div class="progress-bar"><span style="width:' + pct + '%"></span></div><div>' + escapeHtml(msg || "") + " " + pct + "%</div></div>";
   };
-  setProg(0, expanded.length, "Preparing…");
-  let resolved;
+  setProg(0, 1, "Preparing…");
+  const dupEl = document.querySelector('input[name="import-dups"]:checked');
+  prev.dupMode = (dupEl && dupEl.value) || prev.dupMode || "skip";
+  let res;
   try {
-    resolved = await resolveCollection(expanded, setProg);
+    res = await importDrafts(prev.parsed.drafts, {
+      type: destKind, binderId: prev.binderId, startPage: prev.startPage, startSlot: prev.startSlot - 1, dupMode: prev.dupMode,
+    }, setProg);
   } catch (err) {
     if (runBtn) runBtn.disabled = false;
-    return toast(err.message || "Lookup failed.");
+    return toast(err.message || "Could not import those cards.");
   }
+  closeModal();
+  state.importPreview = null;
+  state.lastImport = res;
+  if (destKind === "manabox") go("#/binders");
+  render();
+  let msg = "Imported " + res.imported + " card" + (res.imported === 1 ? "" : "s") + ".";
+  if (res.skipped) msg += " Skipped " + res.skipped + " already saved.";
+  if (res.updated) msg += " Updated " + res.updated + " already saved.";
+  if (res.overflow) msg += " " + res.overflow + " went to the inbox (binder full).";
+  if (res.unresolved.length) msg += " " + res.unresolved.length + " could not be identified: " + res.unresolved.slice(0, 5).map(function (d) { return d.name || d.scryfallId; }).join(", ") + (res.unresolved.length > 5 ? "…" : "");
+  toast(msg);
+}
 
+
+function recordFromResolved(item, now) {
+  const d = item.draft;
+  const c = item.card;
+  const rec = {
+    id: uid(),
+    binderId: null, pageId: null, pageNumber: null, pageName: "",
+    slotIndex: null, slotRow: null, slotCol: null,
+    empty: false,
+    scryfallId: c.scryfallId,
+    name: c.name,
+    set: c.set,
+    setName: c.setName,
+    collectorNumber: c.collectorNumber,
+    imageUrl: c.imageUrl,
+    imageSmall: c.imageSmall,
+    finishes: c.finishes || [],
+    prices: c.prices || null,
+    colors: c.colors || [],
+    colorIdentity: c.colorIdentity || [],
+    typeLine: c.typeLine || "",
+    cmc: c.cmc == null ? null : c.cmc,
+    foil: !!d.foil,
+    finish: d.etched ? "etched" : (d.foil ? "foil" : "nonfoil"),
+    rarity: d.rarity || c.rarity || "",
+    condition: normalizeCondition(d.condition),
+    language: d.language || "",
+    notes: d.notes || "",
+    purchasePrice: d.purchasePrice || "",
+    purchaseCurrency: d.purchaseCurrency || "",
+    manaBoxId: d.manaBoxId || "",
+    misprint: !!d.misprint,
+    altered: !!d.altered,
+    signed: !!d.signed,
+    proxy: !!d.proxy,
+    dateAdded: d.added || now,
+    sourceBinderName: d.binderName || "",
+    sourceBinderType: d.binderType || "",
+    sourcePageName: d.pageName || "",
+  };
+  if (!rec.foil && d.foil !== false && defaultFoilFor(c)) rec.foil = true;
+  return normalizeCardRecord(rec);
+}
+
+function buildRecords(resolved) {
   const now = new Date().toISOString();
   const records = [];
   const unresolved = [];
   resolved.forEach(function (item) {
     const d = item.draft;
     if (!item.card && !d.name && !d.scryfallId) return;
-    if (!item.card) {
-      unresolved.push(d);
-      return;
-    }
-    const rec = {
-      id: uid(),
-      binderId: null,
-      pageId: null,
-      pageNumber: null,
-      pageName: "",
-      slotIndex: null,
-      slotRow: null,
-      slotCol: null,
-      empty: false,
-      scryfallId: item.card.scryfallId,
-      name: item.card.name,
-      set: item.card.set,
-      setName: item.card.setName,
-      collectorNumber: item.card.collectorNumber,
-      imageUrl: item.card.imageUrl,
-      imageSmall: item.card.imageSmall,
-      finishes: item.card.finishes || [],
-      prices: item.card.prices || null,
-      foil: !!d.foil,
-      finish: d.etched ? "etched" : (d.foil ? "foil" : "nonfoil"),
-      rarity: d.rarity || item.card.rarity || "",
-      condition: d.condition || "",
-      language: d.language || "",
-      notes: d.notes || "",
-      purchasePrice: d.purchasePrice || "",
-      purchaseCurrency: d.purchaseCurrency || "",
-      manaBoxId: d.manaBoxId || "",
-      misprint: !!d.misprint,
-      altered: !!d.altered,
-      dateAdded: d.added || now,
-      sourceBinderName: d.binderName || "",
-      sourceBinderType: d.binderType || "",
-    };
-    if (!rec.foil && defaultFoilFor(item.card) && !d.foil && d.foil !== false) rec.foil = defaultFoilFor(item.card);
-    records.push(rec);
+    if (!item.card) { unresolved.push(d); return; }
+    records.push(recordFromResolved(item, now));
   });
+  return { records: records, unresolved: unresolved };
+}
 
-  try {
-    if (destKind === "manabox") await placeByManaBoxNames(records);
-    else if (destKind === "binder") {
-      const overflow = await placeInBinder(records, prev.binderId, prev.startPage, prev.startSlot - 1);
-      if (overflow) toast(overflow + " extra card" + (overflow === 1 ? "" : "s") + " went to the inbox because the binder was full.");
-    } else {
-      await storePutMany("cards", records);
-    }
-  } catch (err) {
-    if (runBtn) runBtn.disabled = false;
-    return toast(err.message || "Could not save the cards.");
+// ---------- Duplicate detection on re-import ----------
+// A copy counts as a duplicate when the same printing + finish + ManaBox binder
+// is already in the collection. Copies are matched one-for-one, so importing
+// 4 Lightning Bolt when 3 are saved finds 3 duplicates and 1 new card.
+function dupKeyFor(o, isDraft) {
+  const id = String(o.scryfallId || "").toLowerCase();
+  const who = id || (String(o.name || "").toLowerCase() + "|" + String(o.set || "").toLowerCase() + "|" + String(o.collectorNumber || "").toLowerCase());
+  const finish = isDraft ? (o.etched ? "etched" : (o.foil ? "foil" : "nonfoil")) : (o.finish || (o.foil ? "foil" : "nonfoil"));
+  const binder = String(isDraft ? (o.binderName || "") : (o.sourceBinderName || "")).toLowerCase();
+  return who + "|" + finish + "|" + binder;
+}
+
+function planDuplicates(expanded) {
+  const pool = {};
+  liveCards().forEach(function (c) {
+    const k = dupKeyFor(c, false);
+    (pool[k] = pool[k] || []).push(c);
+  });
+  const fresh = [];
+  const dups = [];
+  expanded.forEach(function (d) {
+    const k = dupKeyFor(d, true);
+    const list = pool[k];
+    if (list && list.length) dups.push({ draft: d, card: list.shift() });
+    else fresh.push(d);
+  });
+  return { fresh: fresh, dups: dups };
+}
+
+// "Update" keeps the pocket and refreshes the ManaBox details.
+async function updateDuplicates(dups) {
+  const changed = dups.map(function (pair) {
+    const c = pair.card;
+    const d = pair.draft;
+    c.purchasePrice = d.purchasePrice || c.purchasePrice || "";
+    c.purchaseCurrency = d.purchaseCurrency || c.purchaseCurrency || "";
+    if (d.condition) c.condition = normalizeCondition(d.condition);
+    if (d.language) c.language = d.language;
+    c.misprint = !!d.misprint;
+    c.altered = !!d.altered;
+    c.signed = !!d.signed;
+    c.proxy = !!d.proxy;
+    if (d.manaBoxId) c.manaBoxId = d.manaBoxId;
+    if (d.added) c.dateAdded = d.added;
+    if (d.rarity) c.rarity = d.rarity;
+    return c;
+  });
+  await storePutMany("cards", changed);
+  return changed.length;
+}
+
+// One import path for the modal and the test hook.
+async function importDrafts(drafts, dest, onProgress) {
+  dest = dest || { type: "tray" };
+  let expanded = expandQuantities(drafts);
+  const plan = planDuplicates(expanded);
+  const dupMode = dest.dupMode || "skip";
+  let updated = 0;
+  let skipped = 0;
+  if (plan.dups.length && dupMode !== "add") {
+    expanded = plan.fresh;
+    if (dupMode === "replace") updated = await updateDuplicates(plan.dups);
+    else skipped = plan.dups.length;
   }
-
+  const t0 = performance.now();
+  const resolved = expanded.length ? await resolveCollection(expanded, onProgress) : [];
+  const built = buildRecords(resolved);
+  const records = built.records;
+  let overflow = 0;
+  if (dest.type === "manabox") overflow = await placeByManaBoxNames(records);
+  else if (dest.type === "binder") overflow = await placeInBinder(records, dest.binderId, dest.startPage || 1, dest.startSlot || 0);
+  else await storePutMany("cards", records);
+  await applyImportedPageNames(records);
   await reloadCollection();
-  closeModal();
-  state.importPreview = null;
-  render();
-  const placed = records.length;
-  let msg = "Imported " + placed + " card" + (placed === 1 ? "" : "s") + ".";
-  if (unresolved.length) msg += " " + unresolved.length + " could not be identified.";
-  toast(msg);
+  return {
+    ok: true,
+    imported: records.length,
+    unresolved: built.unresolved,
+    overflow: overflow,
+    records: records,
+    duplicates: plan.dups.length,
+    skipped: skipped,
+    updated: updated,
+    ms: Math.round(performance.now() - t0),
+  };
 }
 
 async function placeInBinder(records, binderId, startPage, startSlot) {
@@ -1983,7 +2446,28 @@ async function placeInBinder(records, binderId, startPage, startSlot) {
   return overflow;
 }
 
+
+async function applyImportedPageNames(records) {
+  const byPage = {};
+  records.forEach(function (rec) {
+    if (!rec.pageId || !rec.sourcePageName) return;
+    if (!byPage[rec.pageId]) byPage[rec.pageId] = rec.sourcePageName;
+  });
+  const ids = Object.keys(byPage);
+  if (!ids.length) return;
+  for (const id of ids) {
+    const page = pageById(id);
+    if (!page || page.name) continue;
+    page.name = byPage[id];
+    await storePut("pages", page);
+    state.cards.filter(function (c) { return c.pageId === id; }).forEach(function (c) { c.pageName = page.name; });
+  }
+  const touched = state.cards.filter(function (c) { return ids.indexOf(c.pageId) !== -1; });
+  await storePutMany("cards", touched);
+}
+
 async function placeByManaBoxNames(records) {
+  let overflow = 0;
   const groups = {};
   records.forEach(function (rec) {
     const typ = String(rec.sourceBinderType || "binder").toLowerCase();
@@ -1999,15 +2483,22 @@ async function placeByManaBoxNames(records) {
       binder = {
         id: uid(),
         name: g.name,
-        capacity: g.cards.length > 360 ? 480 : 360,
+        capacity: g.cards.length > 480 ? Math.ceil(g.cards.length / 9) * 9 : (g.cards.length > 360 ? 480 : 360),
         slotsPerPage: 9,
+        tag: g.type === "deck" ? "deck" : "",
+        manaBoxType: g.type,
         createdAt: new Date().toISOString(),
       };
       await storePut("binders", binder);
       state.binders.push(binder);
+    } else if (g.type === "deck" && binder.tag !== "deck") {
+      binder.tag = "deck";
+      binder.manaBoxType = g.type;
+      await storePut("binders", binder);
     }
-    await placeInBinder(g.cards, binder.id, 1, 0);
+    overflow += await placeInBinder(g.cards, binder.id, 1, 0);
   }
+  return overflow;
 }
 
 
@@ -2096,6 +2587,7 @@ function exportCsv() {
     "binder", "page_number", "page_name", "slot_index", "slot_row", "slot_col",
     "card_name", "set", "set_name", "collector_number", "scryfall_id", "image_url",
     "foil", "condition", "language", "notes", "purchase_price", "rarity", "date_added",
+    "purchase_currency", "misprint", "altered", "signed", "proxy", "manabox_id", "manabox_binder", "manabox_binder_type",
   ];
   const lines = [header.join(",")];
   const rows = state.cards.slice().sort(function (a, b) {
@@ -2127,6 +2619,14 @@ function exportCsv() {
       csvCell(c.purchasePrice),
       csvCell(c.rarity),
       csvCell(c.dateAdded),
+      csvCell(c.purchaseCurrency),
+      csvCell(c.misprint ? "true" : "false"),
+      csvCell(c.altered ? "true" : "false"),
+      csvCell(c.signed ? "true" : "false"),
+      csvCell(c.proxy ? "true" : "false"),
+      csvCell(c.manaBoxId),
+      csvCell(c.sourceBinderName),
+      csvCell(c.sourceBinderType),
     ].join(","));
   });
   const stamp = new Date().toISOString().slice(0, 10);
@@ -2272,6 +2772,12 @@ function bindGlobalEvents() {
   document.addEventListener("submit", onAppSubmit);
   document.addEventListener("change", onAppChange);
   document.addEventListener("input", onAppInput);
+  document.addEventListener("focusout", function (event) {
+    if (event.target && event.target.getAttribute && event.target.getAttribute("data-role") === "page-name" && state.pageEdit) {
+      // Esc sets pageEdit to null before blur fires, so a cancel never saves.
+      setTimeout(function () { if (state.pageEdit) commitPageEdit(); }, 0);
+    }
+  });
   document.addEventListener("keydown", onAppKey);
   document.addEventListener("pointerdown", onPointerDown);
   document.addEventListener("pointermove", onPointerMove);
@@ -2302,7 +2808,15 @@ function onResize() {
   }, 150);
 }
 
+let lastPointer = { type: "mouse", x: 0, y: 0 };
+let suppressPageClickUntil = 0;
+
 function onPointerDown(event) {
+  lastPointer = { type: event.pointerType || "mouse", x: event.clientX, y: event.clientY };
+  if (event.target.closest && event.target.closest(".page-header, input, textarea, select")) {
+    swipe.tracking = false;
+    return;
+  }
   const cardEl = event.target.closest && event.target.closest("[data-card]");
   const curl = event.target.closest && event.target.closest('[data-action="curl-start"]');
   if (curl && !cardEl) {
@@ -2363,6 +2877,7 @@ function onPointerMove(event) {
 async function onPointerUp(event) {
   if (curlDrag.active && (event.pointerId === curlDrag.pointerId || event.type === "pointercancel")) {
     curlDrag.active = false;
+    suppressPageClickUntil = Date.now() + 450;
     const p = state.flip.progress;
     if (p >= 0.28) animateFlipTo(1, true);
     else animateFlipTo(0, false);
@@ -2371,6 +2886,7 @@ async function onPointerUp(event) {
   if (drag.readyTimer) { clearTimeout(drag.readyTimer); drag.readyTimer = 0; }
   if (drag.active) {
     event.preventDefault();
+    suppressPageClickUntil = Date.now() + 450;
     await endDrag(event.clientX, event.clientY);
     return;
   }
@@ -2392,10 +2908,45 @@ async function onPointerUp(event) {
       const dx = event.clientX - swipe.x;
       const dy = event.clientY - swipe.y;
       if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        suppressPageClickUntil = Date.now() + 450;
         flipBy(dx < 0 ? 1 : -1);
       }
     }
   }
+}
+
+// Clicking the right page turns forward, the left page turns back.
+// Cards still open their details; headers, menus and pockets in tap-to-move mode are left alone.
+function maybeClickFlip(event) {
+  if (state.route.name !== "binder" || state.flip.active || state.flip.animating) return false;
+  if (Date.now() < suppressPageClickUntil) return false;
+  if (state.tapMove || state.selectedCardId || state.pageEdit || state.openMenu) return false;
+  const t = event.target;
+  if (!t.closest || !t.closest("#book")) return false;
+  if (t.closest("[data-card], .page-header, .menu-pop, button, input, a")) return false;
+  if (Math.hypot(event.clientX - lastPointer.x, event.clientY - lastPointer.y) > 8) return false;
+  const mode = binderMode();
+  // On phones a tap on an empty pocket should not turn the page; swipe or the arrows do that.
+  if (mode === "single" && lastPointer.type !== "mouse") return false;
+  const pageEl = t.closest(".page");
+  let dir = 0;
+  if (mode === "spread") {
+    if (pageEl) {
+      // Opening the cover always turns forward.
+      dir = (pageEl.querySelector(".cover") && state.viewIndex === 0) ? 1 : (pageEl.getAttribute("data-side") === "left" ? -1 : 1);
+    }
+  } else {
+    const book = $("#book").getBoundingClientRect();
+    dir = event.clientX < book.left + book.width * 0.35 ? -1 : 1;
+  }
+  if (!dir) return false;
+  const binder = binderById(state.route.id);
+  if (!binder) return false;
+  const next = state.viewIndex + dir;
+  if (next < 0 || next > viewCount(binder, mode) - 1) return false;
+  event.preventDefault();
+  flipBy(dir);
+  return true;
 }
 
 async function onAppClick(event) {
@@ -2413,6 +2964,7 @@ async function onAppClick(event) {
   }
 
   const actionEl = event.target.closest("[data-action]");
+  if (!actionEl && maybeClickFlip(event)) return;
   if (!actionEl) {
     if (state.openMenu && !event.target.closest(".card-menu") && !event.target.closest(".menu-pop")) {
       state.openMenu = null;
@@ -2478,10 +3030,49 @@ async function onAppClick(event) {
     const binder = binderById(state.route.id);
     if (!binder) return;
     const spread = spreadFor(binder, state.viewIndex, binderMode());
-    const n = spread.right || (spread.left !== "cover" ? spread.left : 1);
-    const page = pageByNumber(binder.id, n) || await ensurePage(binder.id, n);
-    openPageForm({ binderId: binder.id, page: page });
+    const n = typeof spread.left === "number" ? spread.left : (spread.right || 1);
+    startPageEdit(n);
     return;
+  }
+  if (action === "edit-page-name") {
+    event.preventDefault();
+    event.stopPropagation();
+    startPageEdit(Number(actionEl.getAttribute("data-page-number")));
+    return;
+  }
+  if (action === "page-menu") {
+    event.preventDefault();
+    event.stopPropagation();
+    const key = "page-" + actionEl.getAttribute("data-page-number");
+    state.openMenu = state.openMenu === key ? null : key;
+    render();
+    return;
+  }
+  if (action === "clear-page-name") {
+    state.openMenu = null;
+    await savePageName(state.route.id, Number(actionEl.getAttribute("data-page-number")), "");
+    render();
+    toast("Page name removed.");
+    return;
+  }
+  if (action === "tray-color") {
+    const c = actionEl.getAttribute("data-color");
+    state.trayFilter.color = state.trayFilter.color === c ? "" : c;
+    state.trayLimit = 200;
+    saveTrayFilter();
+    return updateTrayList();
+  }
+  if (action === "tray-clear") {
+    state.trayFilter = Object.assign(defaultTrayFilter(), { sort: state.trayFilter.sort });
+    state.trayLimit = 200;
+    saveTrayFilter();
+    const f = $("#tray-filter");
+    if (f) f.outerHTML = trayFilterHtml();
+    return updateTrayList();
+  }
+  if (action === "tray-more") {
+    state.trayLimit += 200;
+    return updateTrayList();
   }
   if (action === "flip-forward") return flipBy(1);
   if (action === "flip-back") return flipBy(-1);
@@ -2631,10 +3222,18 @@ function onAppChange(event) {
       if (nine) nine.checked = true;
     }
   }
+  if (el.name === "import-dups" && state.importPreview) state.importPreview.dupMode = el.value;
+  if (state.panel && el.getAttribute && el.getAttribute("data-role") === "edit-flag") state.panel.flags[el.getAttribute("data-flag")] = el.checked;
+  if (el.getAttribute && el.getAttribute("data-role") === "tray-filter") {
+    state.trayFilter[el.getAttribute("data-key")] = el.value;
+    state.trayLimit = 200;
+    saveTrayFilter();
+    updateTrayList();
+  }
   if (el.name === "import-dest") {
     const opts = $("#import-binder-opts");
     if (opts) opts.style.display = el.value === "binder" ? "block" : "none";
-    if (state.importPreview) state.importPreview.dest = el.value;
+    if (state.importPreview) { state.importPreview.dest = el.value; state.importPreview.destTouched = true; }
   }
 }
 
@@ -2642,6 +3241,15 @@ function onAppInput(event) {
   const el = event.target;
   const role = el.getAttribute("data-role");
   if (role === "edit-name") typeInCardEdit(el.value);
+  if (role === "page-name" && state.pageEdit) state.pageEdit.value = el.value;
+  if (state.panel && role === "edit-price") state.panel.purchasePrice = el.value;
+  if (state.panel && role === "edit-currency") state.panel.purchaseCurrency = el.value;
+  if (role === "tray-q") {
+    state.trayFilter.q = el.value;
+    state.trayLimit = 200;
+    saveTrayFilter();
+    updateTrayList();
+  }
   if (role === "import-paste") {
     if (!state.importPreview) state.importPreview = {};
     state.importPreview.text = el.value;
@@ -2655,6 +3263,11 @@ function onAppInput(event) {
 }
 
 function onAppKey(event) {
+  if (event.target && event.target.getAttribute && event.target.getAttribute("data-role") === "page-name") {
+    if (event.key === "Enter") { event.preventDefault(); commitPageEdit(); return; }
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); cancelPageEdit(); return; }
+    return;
+  }
   if (event.key === "Escape") {
     if (!$("#modal-root").hidden) { closeModal(); return; }
     if (state.panel) { closePanel(); return; }
@@ -2675,8 +3288,8 @@ function onAppKey(event) {
   }
   if (state.route.name === "binder" && !state.panel && $("#modal-root").hidden) {
     if (event.target && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA" || event.target.tagName === "SELECT")) return;
-    if (event.key === "ArrowRight") { event.preventDefault(); flipBy(1); }
-    if (event.key === "ArrowLeft") { event.preventDefault(); flipBy(-1); }
+    if (event.key === "ArrowRight" || event.key === "PageDown") { event.preventDefault(); flipBy(1); }
+    if (event.key === "ArrowLeft" || event.key === "PageUp") { event.preventDefault(); flipBy(-1); }
   }
 }
 
@@ -2772,6 +3385,42 @@ function loadScanEngine() {
   });
 }
 
+// Cards saved before 2.1 have no colors or type line; fetch them quietly so the inbox filters work.
+let backfillRunning = false;
+async function backfillCardMeta() {
+  if (backfillRunning) return 0;
+  const need = liveCards().filter(function (c) { return c.scryfallId && !c.typeLine; });
+  if (!need.length) return 0;
+  backfillRunning = true;
+  let fixed = 0;
+  try {
+    const ids = Array.from(new Set(need.map(function (c) { return c.scryfallId; })));
+    const meta = {};
+    for (let i = 0; i < ids.length; i += COLLECTION_BATCH) {
+      const chunk = ids.slice(i, i + COLLECTION_BATCH);
+      const res = await scryfallPost("/cards/collection", { identifiers: chunk.map(function (id) { return { id: id }; }) });
+      ((res && res.data) || []).forEach(function (raw) { meta[raw.id] = normalizeCard(raw); });
+    }
+    const changed = [];
+    need.forEach(function (c) {
+      const m = meta[c.scryfallId];
+      if (!m) return;
+      c.colors = m.colors; c.colorIdentity = m.colorIdentity; c.typeLine = m.typeLine; c.cmc = m.cmc;
+      if (!c.prices && m.prices) c.prices = m.prices;
+      changed.push(c);
+    });
+    if (changed.length) await storePutMany("cards", changed);
+    fixed = changed.length;
+    foldCache.clear();
+    if (fixed && (state.route.name === "inbox" || state.trayOpen)) updateTrayList();
+  } catch (err) {
+    // Offline is fine: filters by name and set still work.
+  } finally {
+    backfillRunning = false;
+  }
+  return fixed;
+}
+
 // ---------- Boot ----------
 
 async function init() {
@@ -2801,6 +3450,7 @@ async function init() {
     render();
   });
   bindGlobalEvents();
+  setTimeout(backfillCardMeta, 1500);
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
@@ -2845,6 +3495,10 @@ window.__mtgBinder = {
   trayCards: trayCards,
   normalizeCard: normalizeCard,
   lookupNamed: lookupNamed,
+  savePageName: savePageName,
+  restoreBackup: restoreBackup,
+  startPageEdit: startPageEdit,
+  pageTitle: pageTitle,
   importFromText: async function (text, filename, dest) {
     const parsed = detectAndParse(text, filename || "");
     if (parsed.kind === "backup") {
@@ -2852,49 +3506,15 @@ window.__mtgBinder = {
       return { ok: true, kind: "backup" };
     }
     if (parsed.error) return { ok: false, error: parsed.error, parsed: parsed };
-    const expanded = expandQuantities(parsed.drafts || []);
-    const resolved = await resolveCollection(expanded);
-    const now = new Date().toISOString();
-    const records = [];
-    const unresolved = [];
-    resolved.forEach(function (item) {
-      const d = item.draft;
-      if (!item.card) { unresolved.push(d); return; }
-      records.push(normalizeCardRecord({
-        id: uid(),
-        binderId: null, pageId: null, pageNumber: null, slotIndex: null,
-        empty: false,
-        scryfallId: item.card.scryfallId,
-        name: item.card.name,
-        set: item.card.set,
-        setName: item.card.setName,
-        collectorNumber: item.card.collectorNumber,
-        imageUrl: item.card.imageUrl,
-        imageSmall: item.card.imageSmall,
-        finishes: item.card.finishes || [],
-        prices: item.card.prices || null,
-        foil: !!d.foil,
-        finish: d.etched ? "etched" : (d.foil ? "foil" : "nonfoil"),
-        rarity: d.rarity || item.card.rarity || "",
-        condition: d.condition || "",
-        language: d.language || "",
-        notes: d.notes || "",
-        purchasePrice: d.purchasePrice || "",
-        purchaseCurrency: d.purchaseCurrency || "",
-        manaBoxId: d.manaBoxId || "",
-        misprint: !!d.misprint,
-        altered: !!d.altered,
-        dateAdded: d.added || now,
-        sourceBinderName: d.binderName || "",
-        sourceBinderType: d.binderType || "",
-      }));
-    });
-    dest = dest || { type: "tray" };
-    let overflow = 0;
-    if (dest.type === "manabox") await placeByManaBoxNames(records);
-    else if (dest.type === "binder") overflow = await placeInBinder(records, dest.binderId, dest.startPage || 1, dest.startSlot || 0);
-    else await storePutMany("cards", records);
-    await reloadCollection();
-    return { ok: true, kind: parsed.kind, imported: records.length, unresolved: unresolved, overflow: overflow, records: records };
+    const res = await importDrafts(parsed.drafts || [], dest || { type: "tray" });
+    res.kind = parsed.kind;
+    return res;
   },
+  importDrafts: importDrafts,
+  planDuplicates: planDuplicates,
+  filteredTray: function () { return filteredTray(); },
+  setTrayFilter: function (patch) { Object.assign(state.trayFilter, patch || {}); saveTrayFilter(); render(); },
+  totalPages: totalPages,
+  binderValue: binderValue,
+  backfillCardMeta: backfillCardMeta,
 };
