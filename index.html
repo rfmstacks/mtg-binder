@@ -1,14 +1,14 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#101218">
-  <meta name="color-scheme" content="dark">
-  <meta name="description" content="Photograph your Magic: The Gathering binder pages and find exactly where each card is stored.">
+  <meta name="theme-color" content="#121015">
+  <meta name="color-scheme" content="dark light">
+  <meta name="description" content="A virtual zip binder for your Magic: The Gathering collection. Flip the pages, find a card, open the real binder in the same pocket.">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="Binder Catalog">
-  <title>Binder Catalog</title>
+  <meta name="apple-mobile-web-app-title" content="Binder">
+  <title>Virtual Binder</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -24,20 +24,25 @@
       <a class="brand" href="#/binders" data-nav="binders">
         <img src="./favicon.svg" alt="" width="28" height="28">
         <span class="brand-text">
-          <strong>Binder Catalog</strong>
+          <strong>Virtual Binder</strong>
           <em>Magic: The Gathering</em>
         </span>
       </a>
       <nav class="top-nav" aria-label="Primary">
         <a href="#/binders" data-nav="binders">Binders</a>
         <a href="#/search" data-nav="search">Search</a>
+        <a href="#/inbox" data-nav="inbox">Inbox</a>
         <a href="#/backup" data-nav="backup">Backup</a>
       </nav>
+      <div class="top-actions">
+        <button type="button" class="icon-btn" data-action="import-open" aria-label="Import cards" title="Import cards">⇩</button>
+        <button type="button" class="icon-btn" data-action="toggle-theme" aria-label="Switch color theme" title="Light or dark theme">◐</button>
+      </div>
     </div>
   </header>
 
   <main id="app" class="app" tabindex="-1">
-    <p class="boot-msg">Loading your collection…</p>
+    <p class="boot-msg">Opening your binders…</p>
   </main>
 
   <nav class="tab-bar" aria-label="Primary">
@@ -49,23 +54,28 @@
       <span class="tab-icon" aria-hidden="true">⌕</span>
       Search
     </a>
+    <a href="#/inbox" data-nav="inbox">
+      <span class="tab-icon" aria-hidden="true">▭</span>
+      Inbox
+    </a>
     <a href="#/backup" data-nav="backup">
       <span class="tab-icon" aria-hidden="true">⇅</span>
       Backup
     </a>
   </nav>
 
-  <!-- Phone: opens the camera. Desktop: ignored in favor of the upload input. -->
+  <input id="import-file" type="file" accept=".csv,.txt,.json,text/csv,text/plain,application/json" hidden>
   <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
-  <!-- Works on phones and computers; lets you pick a photo already on the device. -->
   <input id="upload-input" type="file" accept="image/*" hidden>
-  <input id="import-input" type="file" accept="application/json,.json" hidden>
+  <input id="backup-input" type="file" accept="application/json,.json" hidden>
 
   <div id="modal-root" class="modal-root" hidden></div>
+  <div id="panel-root" class="panel-root" hidden></div>
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <div id="drag-ghost" class="drag-ghost" hidden></div>
 
   <noscript>
-    <p class="noscript">This app needs JavaScript to store your collection and read card photos.</p>
+    <p class="noscript">This app needs JavaScript to keep your virtual binder in this browser.</p>
   </noscript>
 
   <script src="./app.js" defer></script>

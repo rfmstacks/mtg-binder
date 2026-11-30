@@ -1,11 +1,11 @@
 {
-  "name": "Binder Catalog",
-  "short_name": "Binders",
-  "description": "Catalogue Magic: The Gathering cards stored in zip binders.",
+  "name": "Virtual Binder",
+  "short_name": "Binder",
+  "description": "A virtual zip binder for a Magic: The Gathering collection.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#101218",
-  "theme_color": "#101218",
+  "background_color": "#121015",
+  "theme_color": "#121015",
   "icons": [
     {
       "src": "./favicon.svg",
