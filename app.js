@@ -8,7 +8,7 @@
 "use strict";
 
 const DB_NAME = "mtg-binder-catalog";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const SCRYFALL = "https://api.scryfall.com";
 const SCRYFALL_GAP_MS = 120; // stay comfortably under 10 requests/second
 const MAX_IMAGE_EDGE = 2400;
@@ -78,6 +78,7 @@ function openDb() {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = function (event) {
       const d = event.target.result;
+      const tx = event.target.transaction;
       if (!d.objectStoreNames.contains("binders")) {
         d.createObjectStore("binders", { keyPath: "id" });
       }
@@ -93,6 +94,20 @@ function openDb() {
       }
       if (!d.objectStoreNames.contains("kv")) {
         d.createObjectStore("kv", { keyPath: "key" });
+      }
+      // v1.2: older cards have no foil flag. Treat them as non-foil.
+      if (event.oldVersion < 3 && d.objectStoreNames.contains("cards")) {
+        const store = tx.objectStore("cards");
+        store.openCursor().onsuccess = function (e) {
+          const cursor = e.target.result;
+          if (!cursor) return;
+          const rec = cursor.value;
+          if (typeof rec.foil !== "boolean") {
+            rec.foil = false;
+            cursor.update(rec);
+          }
+          cursor.continue();
+        };
       }
     };
     req.onsuccess = function () {
@@ -146,6 +161,26 @@ async function reloadCollection() {
   state.cards = cards;
 }
 
+async function migrateMissingFoil() {
+  let changed = 0;
+  for (const c of state.cards) {
+    if (typeof c.foil !== "boolean") {
+      c.foil = false;
+      await storePut("cards", c);
+      changed++;
+    }
+  }
+  if (changed) {
+    state.cards = await storeGetAll("cards");
+  }
+}
+
+function normalizeImportedCard(c) {
+  const rec = Object.assign({}, c);
+  if (typeof rec.foil !== "boolean") rec.foil = false;
+  return rec;
+}
+
 async function deleteBinder(id) {
   const pages = state.pages.filter(function (p) { return p.binderId === id; });
   const cards = state.cards.filter(function (c) { return c.binderId === id; });
@@ -196,6 +231,7 @@ function normalizeCard(c) {
   const face = (c.card_faces && c.card_faces[0]) || c;
   const images = c.image_uris || face.image_uris || {};
   const fullName = c.name || face.name || "";
+  const prices = c.prices || {};
   return {
     scryfallId: c.id,
     name: fullName.split(" // ")[0],
@@ -204,7 +240,139 @@ function normalizeCard(c) {
     collectorNumber: c.collector_number || "",
     imageUrl: images.normal || images.large || images.small || "",
     imageSmall: images.small || images.normal || "",
+    finishes: Array.isArray(c.finishes) ? c.finishes.slice() : [],
+    prices: {
+      usd: prices.usd || null,
+      usd_foil: prices.usd_foil || null,
+    },
   };
+}
+
+function defaultFoilFor(card) {
+  const finishes = (card && card.finishes) || [];
+  if (!finishes.length) return false;
+  const hasNonfoil = finishes.indexOf("nonfoil") !== -1;
+  const hasFoil = finishes.indexOf("foil") !== -1 || finishes.indexOf("etched") !== -1;
+  if (hasFoil && !hasNonfoil) return true;
+  return false;
+}
+
+function foilAfterPrintChange(currentFoil, print) {
+  const finishes = (print && print.finishes) || [];
+  if (!finishes.length) return !!currentFoil;
+  const hasNonfoil = finishes.indexOf("nonfoil") !== -1;
+  const hasFoil = finishes.indexOf("foil") !== -1 || finishes.indexOf("etched") !== -1;
+  if (hasFoil && !hasNonfoil) return true;
+  return !!currentFoil;
+}
+
+function displayPrice(card, foil) {
+  if (!card || !card.prices) return null;
+  const raw = foil ? card.prices.usd_foil : card.prices.usd;
+  if (raw == null || raw === "") return null;
+  return "$" + raw;
+}
+
+function foilBadgeHtml(isFoil, extraClass) {
+  if (!isFoil) return "";
+  return '<span class="foil-badge' + (extraClass ? " " + extraClass : "") + '" title="Foil">Foil</span>';
+}
+
+async function lookupNamed(name, mode) {
+  const q = String(name || "").trim();
+  if (!q) return null;
+  if (mode === "exact") {
+    try {
+      const exact = await scryfallGet("/cards/named?exact=" + encodeURIComponent(q));
+      if (exact) return normalizeCard(exact);
+    } catch (err) {}
+  }
+  try {
+    const fuzzy = await scryfallGet("/cards/named?fuzzy=" + encodeURIComponent(q));
+    if (fuzzy) return normalizeCard(fuzzy);
+  } catch (err) {}
+  return null;
+}
+
+function suggestListHtml(names, slot, scope) {
+  if (!names || !names.length) return "";
+  const slotAttr = slot != null ? ' data-slot="' + slot + '"' : "";
+  const scopeAttr = scope ? ' data-scope="' + scope + '"' : "";
+  return '<div class="suggest-list" role="listbox">' + names.map(function (name) {
+    return '<button type="button" role="option" data-action="pick-suggestion"' +
+      slotAttr + scopeAttr + ' data-name="' + escapeHtml(name) + '">' + escapeHtml(name) + "</button>";
+  }).join("") + "</div>";
+}
+
+function refreshSuggestionsList(root, names, slot, scope) {
+  if (!root) return;
+  const existing = root.querySelector(".suggest-list");
+  if (!names || !names.length) {
+    if (existing) existing.remove();
+    const input = root.querySelector("input");
+    if (input) input.setAttribute("aria-expanded", "false");
+    return;
+  }
+  const html = suggestListHtml(names, slot, scope);
+  if (existing) existing.outerHTML = html;
+  else root.insertAdjacentHTML("beforeend", html);
+  const input = root.querySelector("input");
+  if (input) input.setAttribute("aria-expanded", "true");
+}
+
+function nameFieldHtml(opts) {
+  const role = opts.role || "correct-name";
+  const slotAttr = opts.slot != null ? ' data-slot="' + opts.slot + '"' : "";
+  const scope = opts.scope || "review";
+  const inputId = opts.inputId || "";
+  const value = opts.value || "";
+  const suggestions = suggestListHtml(opts.suggestions, opts.slot, scope);
+  const expanded = suggestions ? "true" : "false";
+  return (
+    '<div class="field suggest" data-scope="' + scope + '">' +
+      (inputId ? '<label class="label" for="' + escapeHtml(inputId) + '">Card name</label>' : '<span class="label">Card name</span>') +
+      '<input type="text"' + (inputId ? ' id="' + escapeHtml(inputId) + '"' : "") +
+        ' data-role="' + role + '"' + slotAttr + ' data-scope="' + scope + '"' +
+        ' placeholder="Type the card name…" value="' + escapeHtml(value) + '"' +
+        ' autocomplete="off" autocorrect="off" autocapitalize="words" spellcheck="false"' +
+        ' inputmode="text" enterkeyhint="search" aria-autocomplete="list" aria-expanded="' + expanded + '">' +
+      '<p class="hint">Type a name and pick a suggestion, or press Enter to search.</p>' +
+      suggestions +
+    "</div>"
+  );
+}
+
+function foilToggleHtml(opts) {
+  const foil = !!opts.foil;
+  const slotAttr = opts.slot != null ? ' data-slot="' + opts.slot + '"' : "";
+  const scope = opts.scope || "review";
+  const legendId = opts.legendId || "foil-label-" + (opts.slot != null ? opts.slot : "card");
+  return (
+    '<div class="field">' +
+      '<span class="label" id="' + legendId + '">Finish</span>' +
+      '<div class="foil-toggle" role="group" aria-labelledby="' + legendId + '">' +
+        '<button type="button" class="foil-opt' + (!foil ? " is-on" : "") +
+          '" data-action="set-foil" data-foil="false"' + slotAttr + ' data-scope="' + scope +
+          '" aria-pressed="' + (!foil ? "true" : "false") + '">Non-foil</button>' +
+        '<button type="button" class="foil-opt' + (foil ? " is-on" : "") +
+          '" data-action="set-foil" data-foil="true"' + slotAttr + ' data-scope="' + scope +
+          '" aria-pressed="' + (foil ? "true" : "false") + '">Foil</button>' +
+      "</div>" +
+    "</div>"
+  );
+}
+
+function printGridHtml(prints, selectedId, slot, scope) {
+  if (!prints || !prints.length) return "";
+  const slotAttr = slot != null ? ' data-slot="' + slot + '"' : "";
+  const scopeAttr = ' data-scope="' + (scope || "review") + '"';
+  return '<div class="print-grid">' + prints.map(function (p) {
+    const sel = selectedId && p.scryfallId === selectedId ? " is-selected" : "";
+    return '<button type="button" class="print-opt' + sel + '" data-action="pick-print"' +
+      slotAttr + scopeAttr + ' data-id="' + p.scryfallId + '">' +
+      (p.imageSmall ? '<img src="' + escapeHtml(p.imageSmall) + '" alt="">' : "") +
+      "<small>" + escapeHtml(p.set + " #" + p.collectorNumber) + "</small></button>";
+  }).join("") + "</div>";
 }
 
 async function lookupCandidate(q) {
@@ -1799,6 +1967,7 @@ const state = {
   scan: null,
   searchQuery: "",
   confirmResolve: null,
+  cardEdit: null,
 };
 
 function parseHash() {
@@ -2082,6 +2251,7 @@ function renderPagePreview(binder, page) {
       cells +=
         '<a class="slot-card" href="#/card/' + card.id + '">' +
           '<img src="' + escapeHtml(card.imageSmall) + '" alt="' + escapeHtml(card.name) + '" loading="lazy">' +
+          foilBadgeHtml(card.foil) +
         "</a>";
     } else if (card && card.empty) {
       cells += '<div class="slot-card empty">Empty</div>';
@@ -2128,6 +2298,7 @@ function renderPage(app, id) {
         '<a class="slot-card" href="#/card/' + card.id + '">' +
           '<span class="slot-index">' + (i + 1) + "</span>" +
           '<img src="' + escapeHtml(card.imageSmall || card.imageUrl) + '" alt="' + escapeHtml(card.name) + '" loading="lazy">' +
+          foilBadgeHtml(card.foil) +
         "</a>";
     } else if (card && card.empty) {
       cells += '<div class="slot-card empty"><span class="slot-index">' + (i + 1) + "</span>Empty<br>r" + r + " c" + c + "</div>";
@@ -2155,6 +2326,33 @@ function renderPage(app, id) {
     '<div class="card-grid" style="max-width:720px">' + cells + "</div>";
 }
 
+function ensureCardEdit(card) {
+  if (!state.cardEdit || state.cardEdit.id !== card.id) {
+    const draft = card.empty ? null : {
+      scryfallId: card.scryfallId,
+      name: card.name,
+      set: card.set,
+      setName: card.setName,
+      collectorNumber: card.collectorNumber,
+      imageUrl: card.imageUrl,
+      imageSmall: card.imageSmall,
+      finishes: card.finishes || [],
+      prices: card.prices || null,
+    };
+    state.cardEdit = {
+      id: card.id,
+      query: card.empty ? "" : (card.name || ""),
+      suggestions: [],
+      prints: null,
+      showPrints: false,
+      foil: !!card.foil,
+      draft: draft,
+      busy: false,
+    };
+  }
+  return state.cardEdit;
+}
+
 function renderCard(app, id) {
   const card = cardById(id);
   if (!card) {
@@ -2163,25 +2361,48 @@ function renderCard(app, id) {
   }
   const binder = binderById(card.binderId);
   const page = pageById(card.pageId);
+  const edit = ensureCardEdit(card);
+  const draft = edit.draft;
+  const heading = draft && draft.name ? draft.name : (card.empty ? "Empty pocket" : (card.name || "Unnamed card"));
+  const thumb = (draft && draft.imageUrl) || (!card.empty && card.imageUrl) || "";
+  const price = displayPrice(draft || card, edit.foil);
+  const setText = draft
+    ? (draft.setName ? draft.setName + " (" + draft.set + ")" : (draft.set || "—"))
+    : (card.setName ? card.setName + " (" + card.set + ")" : (card.set || "—"));
+  const numberText = draft ? (draft.collectorNumber || "—") : (card.collectorNumber || "—");
   app.innerHTML =
     '<div class="crumb"><a href="#/binders">Binders</a> <span aria-hidden="true">/</span> ' +
       '<a href="#/binder/' + card.binderId + '">' + escapeHtml(binder ? binder.name : "Binder") + "</a> " +
       '<span aria-hidden="true">/</span> ' +
       '<a href="#/page/' + card.pageId + '">' + escapeHtml(page ? pageTitle(page) : "Page") + "</a>" +
     "</div>" +
-    '<div class="view-head"><h1>' + escapeHtml(card.empty ? "Empty pocket" : card.name) + "</h1></div>" +
+    '<div class="view-head"><h1>' + escapeHtml(heading) + foilBadgeHtml(edit.foil, "is-inline") + "</h1></div>" +
     '<div class="detail-wrap">' +
-      (card.imageUrl && !card.empty ? '<img src="' + escapeHtml(card.imageUrl) + '" alt="">' : "") +
-      '<div class="panel">' +
+      (thumb ? '<img src="' + escapeHtml(thumb) + '" alt="">' : '<div class="slot-card empty" style="max-width:260px">No picture yet</div>') +
+      '<div class="panel card-edit-form">' +
         "<dl class='kv'>" +
           "<dt>Binder</dt><dd>" + escapeHtml(binder ? binder.name : "—") + "</dd>" +
           "<dt>Page</dt><dd>" + (page ? escapeHtml(pageTitle(page)) : "—") + "</dd>" +
           "<dt>Pocket</dt><dd>" + escapeHtml(slotLabel(card, binder)) + "</dd>" +
-          "<dt>Set</dt><dd>" + escapeHtml(card.setName ? (card.setName + " (" + card.set + ")") : (card.set || "—")) + "</dd>" +
-          "<dt>Number</dt><dd>" + escapeHtml(card.collectorNumber || "—") + "</dd>" +
+          "<dt>Set</dt><dd>" + escapeHtml(setText) + "</dd>" +
+          "<dt>Number</dt><dd>" + escapeHtml(numberText) + "</dd>" +
+          (price ? "<dt>Price</dt><dd>" + escapeHtml(price) + "</dd>" : "") +
           "<dt>Added</dt><dd>" + escapeHtml(fmtDate(card.dateAdded)) + "</dd>" +
         "</dl>" +
+        (edit.busy ? '<p class="muted">Looking up that name…</p>' : "") +
+        nameFieldHtml({
+          role: "edit-name",
+          scope: "card",
+          inputId: "edit-card-name",
+          value: edit.query,
+          suggestions: edit.suggestions,
+        }) +
+        foilToggleHtml({ foil: edit.foil, scope: "card", legendId: "foil-label-card" }) +
+        (edit.showPrints ? printGridHtml(edit.prints, draft && draft.scryfallId, null, "card") : "") +
         '<div class="dialog-actions">' +
+          '<button type="button" class="btn" data-action="change-print-card"' + (draft && draft.name ? "" : " disabled") + '>' +
+            (edit.showPrints ? "Hide printings" : "Change set") + "</button>" +
+          '<button type="button" class="btn btn-primary" data-action="save-card-edit">Save changes</button>' +
           '<button type="button" class="btn btn-danger" data-action="delete-card" data-id="' + card.id + '">Remove from page</button>' +
         "</div>" +
       "</div>" +
@@ -2201,7 +2422,7 @@ function renderSearch(app) {
       '<a class="search-hit" href="#/card/' + card.id + '">' +
         (card.imageSmall ? '<img src="' + escapeHtml(card.imageSmall) + '" alt="" loading="lazy">' : "<div></div>") +
         "<div>" +
-          "<h3>" + escapeHtml(card.name) + "</h3>" +
+          "<h3>" + escapeHtml(card.name) + foilBadgeHtml(card.foil, "is-inline") + "</h3>" +
           '<div class="search-loc">' + escapeHtml(loc) + "</div>" +
           '<div class="muted">' + escapeHtml((card.set || "") + (card.collectorNumber ? " · #" + card.collectorNumber : "")) + "</div>" +
         "</div>" +
@@ -2382,7 +2603,7 @@ function renderScan(app) {
   if (scan.step === "review") {
     app.innerHTML = stepper +
       "<h1>Check what we found</h1>" +
-      '<p class="lede">Confirm each card, pick a different printing, type a correction, or mark a pocket empty. Then save the page.</p>' +
+      '<p class="lede">Confirm each card. If the name is wrong or missing, type it and pick a suggestion (or press Enter). Then pick the right printing, mark foil or non-foil, or mark a pocket empty. Save when you are happy.</p>' +
       '<div class="review-list" id="review-list">' + scan.slots.map(reviewItemHtml).join("") + "</div>" +
       '<div class="row" style="margin-top:18px">' +
         '<button type="button" class="btn btn-ghost" data-action="scan-back">Back to align</button>' +
@@ -2445,40 +2666,36 @@ function reviewItemHtml(slot) {
       ? '<span class="badge off">Empty</span>'
       : '<span class="badge warn">Needs a look</span>';
   const name = slot.status === "empty" ? "Empty pocket" : (slot.card ? slot.card.name : "Not recognized");
+  const price = slot.card && slot.status !== "empty" ? displayPrice(slot.card, slot.foil) : null;
   const setLine = slot.card && slot.status !== "empty"
-    ? escapeHtml(slot.card.setName + " · " + slot.card.set + " #" + slot.card.collectorNumber)
+    ? escapeHtml(slot.card.setName + " · " + slot.card.set + " #" + slot.card.collectorNumber) +
+      (price ? " · " + escapeHtml(price) : "")
     : (slot.ocrText ? "Read as: " + escapeHtml(slot.ocrText) : "We could not read a name here.");
   const thumb = slot.card && slot.card.imageSmall && slot.status !== "empty"
-    ? '<img src="' + escapeHtml(slot.card.imageSmall) + '" alt="">'
+    ? '<img src="' + escapeHtml(slot.card.imageSmall) + '" alt="">' + foilBadgeHtml(slot.foil)
     : (slot.cropCanvas ? '<canvas data-slot-canvas="' + slot.index + '"></canvas>' : "");
-  const prints = slot.showPrints && slot.prints
-    ? '<div class="print-grid">' + slot.prints.map(function (p) {
-        const sel = slot.card && p.scryfallId === slot.card.scryfallId ? " is-selected" : "";
-        return '<button type="button" class="print-opt' + sel + '" data-action="pick-print" data-slot="' + slot.index + '" data-id="' + p.scryfallId + '">' +
-          (p.imageSmall ? '<img src="' + escapeHtml(p.imageSmall) + '" alt="">' : "") +
-          "<small>" + escapeHtml(p.set + " #" + p.collectorNumber) + "</small></button>";
-      }).join("") + "</div>"
-    : "";
-  const suggestions = slot.suggestions && slot.suggestions.length
-    ? '<div class="suggest-list">' + slot.suggestions.map(function (name, i) {
-        return '<button type="button" data-action="pick-suggestion" data-slot="' + slot.index + '" data-name="' + escapeHtml(name) + '">' + escapeHtml(name) + "</button>";
-      }).join("") + "</div>"
-    : "";
+  const prints = slot.showPrints ? printGridHtml(slot.prints, slot.card && slot.card.scryfallId, slot.index, "review") : "";
+  const nameValue = slot.query || (slot.card && slot.status !== "empty" ? slot.card.name : slot.ocrText) || "";
   return (
     '<article class="review-item' + (status === "empty" ? " is-empty" : "") + '" data-review-slot="' + slot.index + '">' +
       '<div class="review-thumb">' + thumb + "</div>" +
       '<div class="review-body">' +
         "<div>" + badge + "<span class='muted'>Pocket " + (slot.index + 1) + "</span></div>" +
-        "<h3>" + escapeHtml(name) + "</h3>" +
-        '<div class="set-line">' + setLine + "</div>" +
-        '<div class="field suggest" style="margin-bottom:8px">' +
-          '<input type="text" data-role="correct-name" data-slot="' + slot.index + '" placeholder="Type the real name…" value="' +
-            escapeHtml(slot.query || (slot.card && slot.status !== "empty" ? slot.card.name : slot.ocrText) || "") + '" autocomplete="off">' +
-          suggestions +
-        "</div>" +
+        "<h3>" + escapeHtml(name) + foilBadgeHtml(slot.status !== "empty" && slot.foil, "is-inline") + "</h3>" +
+        '<div class="set-line">' + setLine + (slot.busy ? " Looking up…" : "") + "</div>" +
+        nameFieldHtml({
+          role: "correct-name",
+          scope: "review",
+          inputId: "name-slot-" + slot.index,
+          slot: slot.index,
+          value: nameValue,
+          suggestions: slot.suggestions,
+        }) +
+        (slot.card && status !== "empty" ? foilToggleHtml({ foil: slot.foil, slot: slot.index, scope: "review", legendId: "foil-label-" + slot.index }) : "") +
         prints +
         '<div class="review-actions">' +
-          (status !== "empty" ? '<button type="button" class="btn" data-action="change-print" data-slot="' + slot.index + '">Change set</button>' : "") +
+          (slot.card && status !== "empty" ? '<button type="button" class="btn" data-action="change-print" data-slot="' + slot.index + '">' +
+            (slot.showPrints ? "Hide printings" : "Change set") + "</button>" : "") +
           '<button type="button" class="btn" data-action="mark-empty" data-slot="' + slot.index + '">' +
             (status === "empty" ? "Undo empty" : "Mark empty") + "</button>" +
         "</div>" +
@@ -2742,6 +2959,8 @@ async function beginRead() {
       suggestions: [],
       prints: null,
       showPrints: false,
+      foil: false,
+      busy: false,
     };
     try {
       const rec = await recognizeSlot(item, { allowEmpty: true });
@@ -2753,6 +2972,7 @@ async function beginRead() {
         slot.card = rec.card;
         slot.status = "ok";
         slot.query = rec.card.name;
+        slot.foil = defaultFoilFor(rec.card);
       } else if (rec.ok && rec.name) {
         slot.card = {
           scryfallId: rec.scryfallId,
@@ -2765,6 +2985,7 @@ async function beginRead() {
         };
         slot.status = "ok";
         slot.query = rec.name;
+        slot.foil = defaultFoilFor(slot.card);
       }
     } catch (err) {
       slot.ocrText = "";
@@ -2846,6 +3067,9 @@ async function saveScan() {
       collectorNumber: slot.card && slot.status !== "empty" ? slot.card.collectorNumber : "",
       imageUrl: slot.card && slot.status !== "empty" ? slot.card.imageUrl : "",
       imageSmall: slot.card && slot.status !== "empty" ? slot.card.imageSmall : "",
+      finishes: slot.card && slot.status !== "empty" ? (slot.card.finishes || []) : [],
+      prices: slot.card && slot.status !== "empty" ? (slot.card.prices || null) : null,
+      foil: slot.card && slot.status !== "empty" ? !!slot.foil : false,
       dateAdded: now,
     };
     // If the user left an unmatched slot without marking it empty, keep it vacant
@@ -2929,15 +3153,23 @@ function downloadBlob(filename, text, mime) {
   setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
 }
 
-function exportJson() {
-  const payload = {
-    version: 1,
+function buildExportPayload() {
+  return {
+    version: 2,
     app: "binder-catalog",
     exportedAt: new Date().toISOString(),
     binders: state.binders,
     pages: state.pages,
-    cards: state.cards,
+    cards: state.cards.map(function (c) {
+      const rec = Object.assign({}, c);
+      if (typeof rec.foil !== "boolean") rec.foil = false;
+      return rec;
+    }),
   };
+}
+
+function exportJson() {
+  const payload = buildExportPayload();
   const stamp = new Date().toISOString().slice(0, 10);
   downloadBlob("binder-catalog-" + stamp + ".json", JSON.stringify(payload, null, 2), "application/json");
   toast("JSON backup downloaded.");
@@ -2946,7 +3178,7 @@ function exportJson() {
 function exportCsv() {
   const header = [
     "binder", "page_number", "page_name", "slot_index", "slot_row", "slot_col",
-    "card_name", "set", "set_name", "collector_number", "scryfall_id", "image_url", "date_added",
+    "card_name", "set", "set_name", "collector_number", "scryfall_id", "image_url", "foil", "date_added",
   ];
   const lines = [header.join(",")];
   const rows = state.cards.slice().sort(function (a, b) {
@@ -2970,6 +3202,7 @@ function exportCsv() {
       csvCell(c.collectorNumber),
       csvCell(c.scryfallId),
       csvCell(c.imageUrl),
+      csvCell(c.foil ? "true" : "false"),
       csvCell(c.dateAdded),
     ].join(","));
   });
@@ -3011,7 +3244,7 @@ async function onImportChosen(event) {
       await clearAllData(true);
       for (const b of data.binders) await storePut("binders", b);
       for (const p of data.pages) await storePut("pages", p);
-      for (const c of data.cards) await storePut("cards", c);
+      for (const c of data.cards) await storePut("cards", normalizeImportedCard(c));
     } else {
       const idMapBinders = {};
       const idMapPages = {};
@@ -3026,11 +3259,11 @@ async function onImportChosen(event) {
         await storePut("pages", np);
       }
       for (const c of data.cards) {
-        const nc = Object.assign({}, c, {
+        const nc = normalizeImportedCard(Object.assign({}, c, {
           id: uid(),
           binderId: idMapBinders[c.binderId] || c.binderId,
           pageId: idMapPages[c.pageId] || c.pageId,
-        });
+        }));
         await storePut("cards", nc);
       }
     }
@@ -3075,31 +3308,47 @@ async function onPhotoChosen(event) {
 
 const autoTimers = {};
 
-async function applyNameToSlot(index, name) {
+async function applyNameToSlot(index, name, opts) {
+  opts = opts || {};
   const slot = state.scan && state.scan.slots[index];
   if (!slot) return;
+  const q = String(name || "").trim();
   slot.query = name;
   slot.suggestions = [];
+  slot.prints = null;
   slot.showPrints = false;
-  if (!String(name).trim()) {
+  slot.busy = true;
+  refreshReviewItem(index);
+  if (!q) {
     slot.card = null;
     slot.status = "fail";
+    slot.busy = false;
     refreshReviewItem(index);
     return;
   }
   try {
-    const found = await identifyName(String(name).trim());
-    if (found.card) {
-      slot.card = found.card;
+    const card = await lookupNamed(q, opts.exact ? "exact" : "fuzzy");
+    if (card) {
+      slot.card = card;
       slot.status = "edited";
-      slot.query = found.card.name;
+      slot.query = card.name;
+      slot.foil = defaultFoilFor(card);
+      try {
+        slot.prints = await fetchPrints(card.name);
+        slot.showPrints = true;
+      } catch (err) {
+        slot.prints = null;
+        slot.showPrints = false;
+      }
     } else {
       slot.card = null;
       slot.status = "fail";
+      toast("Could not find a card named “" + q + "”.");
     }
   } catch (err) {
     toast(err.message || "Lookup failed.");
   }
+  slot.busy = false;
   refreshReviewItem(index);
 }
 
@@ -3107,30 +3356,141 @@ async function typeInSlot(index, value) {
   const slot = state.scan && state.scan.slots[index];
   if (!slot) return;
   slot.query = value;
-  clearTimeout(autoTimers[index]);
-  autoTimers[index] = setTimeout(async function () {
+  clearTimeout(autoTimers["slot-" + index]);
+  autoTimers["slot-" + index] = setTimeout(async function () {
+    if (slot.query !== value) return;
     if (value.trim().length < 2) {
       slot.suggestions = [];
-      refreshReviewItem(index);
-      const input = document.querySelector('input[data-role="correct-name"][data-slot="' + index + '"]');
-      if (input) {
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
+    } else {
+      try {
+        slot.suggestions = await autocompleteNames(value);
+      } catch (err) {
+        slot.suggestions = [];
       }
+    }
+    // Update only the suggestion list so a phone keyboard does not lose focus.
+    const wrap = document.querySelector('[data-review-slot="' + index + '"] .suggest');
+    refreshSuggestionsList(wrap, slot.suggestions, index, "review");
+  }, 280);
+}
+
+async function applyNameToCardEdit(name, opts) {
+  opts = opts || {};
+  const edit = state.cardEdit;
+  if (!edit) return;
+  const q = String(name || "").trim();
+  edit.query = name;
+  edit.suggestions = [];
+  edit.prints = null;
+  edit.showPrints = false;
+  if (!q) {
+    toast("Type a card name first.");
+    render();
+    return;
+  }
+  edit.busy = true;
+  render();
+  try {
+    const card = await lookupNamed(q, opts.exact ? "exact" : "fuzzy");
+    if (card) {
+      edit.draft = card;
+      edit.query = card.name;
+      edit.foil = defaultFoilFor(card);
+      try {
+        edit.prints = await fetchPrints(card.name);
+        edit.showPrints = true;
+      } catch (err) {
+        edit.prints = null;
+        edit.showPrints = false;
+      }
+    } else {
+      toast("Could not find a card named “" + q + "”.");
+    }
+  } catch (err) {
+    toast(err.message || "Lookup failed.");
+  }
+  edit.busy = false;
+  render();
+}
+
+async function typeInCardEdit(value) {
+  const edit = state.cardEdit;
+  if (!edit) return;
+  edit.query = value;
+  clearTimeout(autoTimers["card-edit"]);
+  autoTimers["card-edit"] = setTimeout(async function () {
+    if (!state.cardEdit || state.cardEdit.query !== value) return;
+    if (value.trim().length < 2) {
+      edit.suggestions = [];
+    } else {
+      try {
+        edit.suggestions = await autocompleteNames(value);
+      } catch (err) {
+        edit.suggestions = [];
+      }
+    }
+    const wrap = document.querySelector('.card-edit-form .suggest, .suggest[data-scope="card"]');
+    refreshSuggestionsList(wrap, edit.suggestions, null, "card");
+  }, 280);
+}
+
+async function saveCardEdit() {
+  const edit = state.cardEdit;
+  const card = edit && cardById(edit.id);
+  if (!edit || !card) return;
+  if (edit.query && edit.query.trim() && (!edit.draft || String(edit.draft.name).toLowerCase() !== edit.query.trim().toLowerCase())) {
+    await applyNameToCardEdit(edit.query, { exact: false });
+  }
+  const latest = state.cardEdit;
+  if (!latest || !latest.draft || !latest.draft.name) {
+    toast("Type a card name and pick it from the list, or press Enter.");
+    return;
+  }
+  const draft = latest.draft;
+  card.empty = false;
+  card.scryfallId = draft.scryfallId || "";
+  card.name = draft.name;
+  card.set = draft.set || "";
+  card.setName = draft.setName || "";
+  card.collectorNumber = draft.collectorNumber || "";
+  card.imageUrl = draft.imageUrl || "";
+  card.imageSmall = draft.imageSmall || "";
+  card.finishes = draft.finishes || [];
+  card.prices = draft.prices || null;
+  card.foil = !!latest.foil;
+  await storePut("cards", card);
+  await reloadCollection();
+  state.cardEdit = null;
+  render();
+  toast("Card updated.");
+}
+
+async function loadCardEditPrints() {
+  const edit = state.cardEdit;
+  if (!edit || !edit.draft || !edit.draft.name) {
+    toast("Name the card first, then pick a printing.");
+    return;
+  }
+  if (edit.showPrints) {
+    edit.showPrints = false;
+    render();
+    return;
+  }
+  if (!edit.prints) {
+    edit.busy = true;
+    render();
+    try {
+      edit.prints = await fetchPrints(edit.draft.name);
+    } catch (err) {
+      toast(err.message || "Could not load printings.");
+      edit.busy = false;
+      render();
       return;
     }
-    try {
-      slot.suggestions = await autocompleteNames(value);
-    } catch (err) {
-      slot.suggestions = [];
-    }
-    refreshReviewItem(index);
-    const input = document.querySelector('input[data-role="correct-name"][data-slot="' + index + '"]');
-    if (input) {
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-    }
-  }, 220);
+    edit.busy = false;
+  }
+  edit.showPrints = true;
+  render();
 }
 
 function bindGlobalEvents() {
@@ -3319,12 +3679,27 @@ async function onAppClick(event) {
     return;
   }
   if (action === "pick-print") {
+    const scope = actionEl.getAttribute("data-scope") || "review";
+    if (scope === "card") {
+      const edit = state.cardEdit;
+      const print = edit && (edit.prints || []).find(function (p) { return p.scryfallId === id; });
+      if (print) {
+        edit.draft = print;
+        edit.query = print.name;
+        edit.foil = foilAfterPrintChange(edit.foil, print);
+        edit.showPrints = false;
+        render();
+      }
+      return;
+    }
     const index = Number(slot);
-    const s = state.scan.slots[index];
+    const s = state.scan && state.scan.slots[index];
+    if (!s) return;
     const print = (s.prints || []).find(function (p) { return p.scryfallId === id; });
     if (print) {
       s.card = print;
       s.status = "edited";
+      s.foil = foilAfterPrintChange(s.foil, print);
       s.showPrints = false;
       refreshReviewItem(index);
     }
@@ -3332,8 +3707,34 @@ async function onAppClick(event) {
   }
   if (action === "pick-suggestion") {
     const name = actionEl.getAttribute("data-name");
-    applyNameToSlot(Number(slot), name);
+    const scope = actionEl.getAttribute("data-scope") || "review";
+    if (scope === "card") applyNameToCardEdit(name, { exact: true });
+    else applyNameToSlot(Number(slot), name, { exact: true });
     return;
+  }
+  if (action === "set-foil") {
+    const foil = actionEl.getAttribute("data-foil") === "true";
+    const scope = actionEl.getAttribute("data-scope") || "review";
+    if (scope === "card") {
+      if (state.cardEdit) {
+        state.cardEdit.foil = foil;
+        render();
+      }
+      return;
+    }
+    const index = Number(slot);
+    const s = state.scan && state.scan.slots[index];
+    if (s) {
+      s.foil = foil;
+      refreshReviewItem(index);
+    }
+    return;
+  }
+  if (action === "change-print-card") {
+    return loadCardEditPrints();
+  }
+  if (action === "save-card-edit") {
+    return saveCardEdit();
   }
   if (action === "export-json") return exportJson();
   if (action === "export-csv") return exportCsv();
@@ -3509,8 +3910,12 @@ function onAppChange(event) {
 
 function onAppInput(event) {
   const el = event.target;
-  if (el.getAttribute("data-role") === "correct-name") {
+  const role = el.getAttribute("data-role");
+  if (role === "correct-name") {
     typeInSlot(Number(el.getAttribute("data-slot")), el.value);
+  }
+  if (role === "edit-name") {
+    typeInCardEdit(el.value);
   }
 }
 
@@ -3525,11 +3930,18 @@ function onAppKey(event) {
       render();
     }
   }
-  if (event.key === "Enter" && event.target.getAttribute("data-role") === "correct-name") {
-    event.preventDefault();
-    const index = Number(event.target.getAttribute("data-slot"));
-    clearTimeout(autoTimers[index]);
-    applyNameToSlot(index, event.target.value);
+  if (event.key === "Enter") {
+    const role = event.target.getAttribute && event.target.getAttribute("data-role");
+    if (role === "correct-name") {
+      event.preventDefault();
+      const index = Number(event.target.getAttribute("data-slot"));
+      clearTimeout(autoTimers["slot-" + index]);
+      applyNameToSlot(index, event.target.value, { exact: false });
+    } else if (role === "edit-name") {
+      event.preventDefault();
+      clearTimeout(autoTimers["card-edit"]);
+      applyNameToCardEdit(event.target.value, { exact: false });
+    }
   }
 }
 
@@ -3542,6 +3954,7 @@ async function init() {
       escapeHtml(err.message || String(err)) + "</p></div>";
     return;
   }
+  await migrateMissingFoil();
   state.ready = true;
   state.route = parseHash();
   if (state.route.name === "search") state.searchQuery = state.route.q || "";
@@ -3550,8 +3963,12 @@ async function init() {
   }
   render();
   window.addEventListener("hashchange", function () {
+    const prev = state.route;
     state.route = parseHash();
     if (state.route.name === "search" && state.route.q) state.searchQuery = state.route.q;
+    if (!(state.route.name === "card" && prev && prev.name === "card" && state.route.id === prev.id)) {
+      state.cardEdit = null;
+    }
     state.openMenu = null;
     render();
   });
@@ -3563,8 +3980,19 @@ else init();
 
 // Test helpers used by the automated recognition check. Not needed to use the app.
 window.__mtgBinder = {
-  version: "1.1.0",
+  version: "1.2.0",
   getState: function () { return state; },
+  render: render,
+  storePut: storePut,
+  clearAllData: clearAllData,
+  applyNameToSlot: applyNameToSlot,
+  applyNameToCardEdit: applyNameToCardEdit,
+  lookupNamed: lookupNamed,
+  defaultFoilFor: defaultFoilFor,
+  foilAfterPrintChange: foilAfterPrintChange,
+  displayPrice: displayPrice,
+  buildExportPayload: buildExportPayload,
+  autocompleteNames: autocompleteNames,
   layoutFor: layoutFor,
   findHomography: findHomography,
   applyH: applyH,
